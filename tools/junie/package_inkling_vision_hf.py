@@ -708,8 +708,6 @@ def _probe_strata_table(
 
 def verify_vision_strata(path: Path, *, verify_hashes: bool = True) -> VerifiedVisionShardInfo:
     """Verify an Inkling-2-Mini ``.strata`` Vision shard (header, zstd manifest, tensors, SHA-256s)."""
-    import zstandard as zstd
-
     if not path.is_file():
         raise PackageError(f"Vision shard file not found: {path}")
     file_size = path.stat().st_size
@@ -755,6 +753,9 @@ def verify_vision_strata(path: Path, *, verify_hashes: bool = True) -> VerifiedV
             raise PackageError(f"Truncated Section 0 in {path}")
         if verify_hashes and hashlib.sha256(sec0_raw).digest() != sec0.sha256:
             raise PackageError(f"Section 0 SHA-256 mismatch in {path}")
+
+        check_dependencies()
+        import zstandard as zstd
 
         try:
             manifest_bytes = zstd.ZstdDecompressor().decompress(sec0_raw)
@@ -835,6 +836,7 @@ def pack_vision_strata_from_safetensors(
     out=None,
 ) -> VerifiedVisionShardInfo:
     """Pack all ``model.visual.*`` tensors from Hugging Face safetensors into a verified ``.strata`` Vision shard."""
+    check_dependencies()
     import zstandard as zstd
 
     stdout = sys.stdout if out is None else out

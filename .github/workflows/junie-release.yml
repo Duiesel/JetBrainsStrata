@@ -169,6 +169,10 @@ jobs:
         run: |
           Set-StrictMode -Version Latest
           $ErrorActionPreference = 'Stop'
+          & python -m pip install --disable-pip-version-check --quiet zstandard
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to install test dependency zstandard (exit code $LASTEXITCODE)"
+          }
           & python -m unittest discover -s tools/junie -p "test_*.py" -v
           if ($LASTEXITCODE -ne 0) {
             throw "Unit tests failed with exit code $LASTEXITCODE"
@@ -377,6 +381,7 @@ jobs:
             ninja-build \
             python3 \
             python3-pip \
+            python3-zstandard \
             ca-certificates \
             curl \
             unzip

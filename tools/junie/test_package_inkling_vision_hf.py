@@ -1,6 +1,7 @@
 """Unit tests for tools/junie/package_inkling_vision_hf.py."""
 from __future__ import annotations
 
+import importlib.util
 import io
 import json
 import struct
@@ -10,6 +11,8 @@ import zipfile
 from pathlib import Path
 
 import package_inkling_vision_hf as mod
+
+HAS_ZSTANDARD = importlib.util.find_spec("zstandard") is not None
 
 
 def _write_test_safetensors(path: Path, tensors: dict[str, tuple[str, list[int], bytes]]) -> None:
@@ -136,6 +139,7 @@ class TestPackageInklingVisionHF(unittest.TestCase):
         assert res.index_json is not None
         self.assertEqual([f.name for f in res.safetensors_files], ["model-00001-of-00002.safetensors"])
 
+    @unittest.skipUnless(HAS_ZSTANDARD, "zstandard not installed")
     def test_pack_and_verify_16k_and_4k_from_local_safetensors(self) -> None:
         for layout in ("16k", "4k"):
             with self.subTest(layout=layout), tempfile.TemporaryDirectory() as td:
@@ -172,6 +176,7 @@ class TestPackageInklingVisionHF(unittest.TestCase):
                 self.assertEqual(mod.run_package(vargs, out=vbuf), 0)
                 self.assertIn("Verified inkling2_vision", vbuf.getvalue())
 
+    @unittest.skipUnless(HAS_ZSTANDARD, "zstandard not installed")
     def test_pack_with_zip_and_keep_work(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -202,6 +207,7 @@ class TestPackageInklingVisionHF(unittest.TestCase):
                 mod.verify_vision_strata(fake)
             self.assertIn("Invalid .strata magic", str(ctx.exception))
 
+    @unittest.skipUnless(HAS_ZSTANDARD, "zstandard not installed")
     def test_verify_detects_corrupted_section1(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
