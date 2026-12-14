@@ -1773,6 +1773,9 @@ public:
                     }
                 }
                 if (any_img) {
+                    if (runner_->kvq_phase_sep && slot == 0) {
+                        runner_->ensure_phase_for_batch(M, p0);
+                    }
                     std::vector<float> img_flat((size_t)M * strata::ink::kInkHidden, 0.0f);
                     for (int k = 0; k < M; ++k) {
                         if (is_img[k]) {
