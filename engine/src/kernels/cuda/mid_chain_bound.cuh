@@ -11,7 +11,7 @@
 
 static __device__ unsigned long long* mid_mkb_word;
 
-#if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ unsigned long long mid_mkb_now() {
     unsigned long long t;
     asm volatile("mov.u64 %0,%%globaltimer;" : "=l"(t));
@@ -25,6 +25,7 @@ __device__ __forceinline__ bool mid_mkb_give_up(unsigned long long t0, int kind,
                                             blockIdx.x));
 }
 
+#if __CUDA_ARCH__ >= 900
 __device__ __forceinline__ bool mid_mkb_try(unsigned bar, unsigned ph) {
     unsigned d;
     asm volatile("{ .reg .pred p; mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2; selp.u32 %0, 1, 0, p; }"
@@ -38,4 +39,5 @@ __device__ __forceinline__ void mid_mkb_mwait(unsigned bar, unsigned ph, int lin
     while (!mid_mkb_try(bar, ph))
         if (mid_mkb_now() - t0 > strata::kernels::kWaitPollNs && mid_mkb_give_up(t0, 1, line)) return;
 }
+#endif
 #endif

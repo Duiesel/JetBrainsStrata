@@ -1,4 +1,4 @@
-// src/kernels/cuda/mid_chain.cu - Persistent cooperative GDN middle kernel (sm_90+).
+// src/kernels/cuda/mid_chain.cu - Persistent cooperative GDN middle kernel (sm_80+).
 //
 // Ported/adapted from jesdga95/basalt (MIT License).
 // Built WITHOUT --use_fast_math, matching dense_tc.cu and gdn_window.cu.
@@ -89,7 +89,7 @@ struct MPerm {
 };
 static_assert(sizeof(MPerm) <= 4096, "MPerm exceeds tail");
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ void m_tile(const MP& p, const MPerm& L, int tile, const uint8_t*& src, int& bytes,
                                        int& type, float*& y, int& n_out, int& row0) {
     if (tile < P_NTQ) {
@@ -110,6 +110,7 @@ __device__ __forceinline__ void m_tile(const MP& p, const MPerm& L, int tile, co
     }
 }
 
+#if __CUDA_ARCH__ >= 900
 __device__ __forceinline__ void m_fill(const MP& p, MPerm& P, const PSplit& ps, int k, char* sm) {
     const uint8_t* s;
     int by, ty, no, r0;
@@ -119,11 +120,21 @@ __device__ __forceinline__ void m_fill(const MP& p, MPerm& P, const PSplit& ps, 
     mbar_expect_tx(&P.slot[sl], by);
     bulk_w2s(sm + (size_t) sl * P.geo.slotb, s, by, &P.slot[sl]);
 }
+#else
+__device__ __forceinline__ void m_fill_sm80(const MP& p, const MPerm& P, const PSplit& ps, int k, char* sm, int ltid) {
+    const uint8_t* s;
+    int by, ty, no, r0;
+    float* y;
+    m_tile(p, P, ps.tile(k), s, by, ty, y, no, r0);
+    const int sl = k % P.geo.ns;
+    dtc_cp_async_16(reinterpret_cast<uint8_t*>(sm) + (size_t) sl * P.geo.slotb, s, (uint32_t) by, ltid, 256);
+}
+#endif
 #endif
 
 template <int TM, int FQ, int FZ, int FO>
 __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const int T = TM <= RXT ? TM : p.T;
     extern __shared__ __align__(128) char sm_dyn[];
     char* sm = sm_dyn;
@@ -132,12 +143,14 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
     const int tid = threadIdx.x, wp = tid >> 5, lane = tid & 31, G = gridDim.x;
     unsigned tk = 0;
     if (tid == 0) tk = atomicInc(&p.cnt[2 * NCTR], (unsigned) (G - 1));
+#if __CUDA_ARCH__ >= 900
     if (tid == 0) {
         for (int s = 0; s < P_SLOTS; ++s) mbar_init(&P.slot[s], 1);
         mbar_init(&P.ofull, 1);
         mbar_init(&P.oxbar, 1);
         mbar_init(&P.rbar, 1);
     }
+#endif
     {
         constexpr int NR = (int) (sizeof(DecRecArgs) / 4);
         static_assert(NR <= CT, "argument batch");
@@ -157,7 +170,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
     if (tid == 0) P.vb = (int) (tk % (unsigned) G);
     __syncthreads();
     const int b = P.vb;
-    unsigned PH = 0;
+    [[maybe_unused]] unsigned PH = 0;
     unsigned* c = p.cnt + (size_t) p.par * NCTR;
     unsigned* flg = p.cnt + FLG0 + (size_t) p.par * NFLG;
     const bool full = MID_TUNED && G == R_CTA0 + R_HV;
@@ -173,6 +186,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
     const int n_out = p.out != 0 && b < O_TILES ? (O_TILES - b + G - 1) / G : 0;
     const bool out_role = n_out > 0;
 
+#if __CUDA_ARCH__ >= 900
     if (tid == 0) {
         pfence();
         for (int k = 0; k < P.geo.ns && k < mine; ++k) m_fill(p, P, ps, k, sm);
@@ -198,6 +212,17 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
         }
         if (ot + G < O_TILES) pf_l2(P.lwo + (size_t) ((ot + G) * 16) * P.geo.orow, (size_t) 16 * P.geo.orow);
     };
+#else
+    auto out_req_sm80 = [&](int ot) {
+        const int n16 = P.geo.orb >> 4;
+        const uint32_t row_sb = (uint32_t) __cvta_generic_to_shared(sm + (size_t) wp * P.geo.ors);
+        const uint8_t* row_src = P.lwo + (size_t) (ot * 16 + wp) * P.geo.orow;
+        for (int c16 = lane; c16 < n16; c16 += 32)
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                         ::"r"(row_sb + (uint32_t) (c16 << 4)), "l"(row_src + ((size_t) c16 << 4)) : "memory");
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
+    };
+#endif
     pdl_wait();
     if (b == 0 && tid == 0)
         for (int k = 0; k < NCTR; ++k) p.cnt[(1 - p.par) * NCTR + k] = 0;
@@ -206,6 +231,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
     dtc_pdl_launch_dependents();
 
     // ======== pair (qkv + z projections + alpha/beta gates)
+#if __CUDA_ARCH__ >= 900
     {
         const int gi = wp >> 3, lw = wp & 7, ltid = tid & 255, g = lane >> 2, t = lane & 3;
         const int hb = lw & 3, n = hb & 1, nchunk = P_NIN / 512, nb32 = P_NIN / 32;
@@ -276,9 +302,129 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
         for (int k = 0; k < mine; ++k) PH ^= 1u << (PB_SLOT + k % P.geo.ns);
         cbar();
     }
+#else
+    // sm_80..89: all 512 threads collaborate per tile with 2-slot cp.async double-buffering (works even for Q8_0 ns=2!).
+    {
+        const int g = lane >> 2, t = lane & 3, hb = wp & 3, sbi = hb >> 1, n = hb & 1;
+        const int nchunk = P_NIN / 512, nb32 = P_NIN / 32;
+        float* gred = reinterpret_cast<float*>(sm + OFF_PRED);
+        auto fill_all = [&](int k) {
+            const uint8_t* s;
+            int by, ty, no, r0;
+            float* y;
+            m_tile(p, P, ps.tile(k), s, by, ty, y, no, r0);
+            const int sl = k & 1;
+            dtc_cp_async_16(reinterpret_cast<uint8_t*>(sm) + (size_t) sl * P.geo.slotb, s, (uint32_t) by, tid, CT);
+        };
+        if (0 < mine) fill_all(0);
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
+        if (1 < mine) fill_all(1);
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
+        XFrag xs[2];
+#pragma unroll
+        for (int j = 0; j < 2; ++j)
+            if (mine > 0 && (wp >> 2) + 4 * j < nchunk)
+                pair_xfrag_cg(xs[j], (wp >> 2) + 4 * j, hb, g, t, p.xq, nb32, T);
+        auto ab_jobs_all = [&]() {
+            const int j0 = full ? (b - Q3_0) * 8 : b * 8, js = full ? 320 : G * 8;
+            if (wp < 8) {
+                for (int j = j0 + wp; j < R_HV * 2 * T; j += js) {
+                    const int head = j / (2 * T), r = j % (2 * T);
+                    const float v = ab_one_g(P.ra, head, (r & 1) != 0, r >> 1, lane);
+                    if (lane == 0) p.abv[head * 2 * XT + r] = v;
+                }
+            }
+            cbar();
+            if (p.rflag != 0 && tid == 0 && j0 < R_HV * 2 * T) redrel(&flg[P_NTQ]);
+        };
+        const bool no_qkv = mine == 0 || ps.tile(0) >= P_NTQ;
+        if (!full && no_qkv) ab_jobs_all();
+        if (tid == 0 && no_qkv) {
+            redrel(&c[C_PAIR]);
+            redrel(&c[C_PAIR]);
+        }
+        for (int k = 0; k < mine; ++k) {
+            const int slot = k & 1;
+            const uint8_t* s;
+            int by, ty, no, row0;
+            float* y;
+            m_tile(p, P, ps.tile(k), s, by, ty, y, no, row0);
+            asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+            cbar();
+            const uint8_t* sl = reinterpret_cast<const uint8_t*>(sm) + (size_t) slot * P.geo.slotb;
+            const int row_bytes = (P_NIN / 256) * sb_bytes(ty);
+            float acc[4] = {0.f, 0.f, 0.f, 0.f};
+            by_tq_tz<FQ, FZ>(ty, P.geo.tq, [&](auto TY) {
+                constexpr int TT = decltype(TY)::value, SB = Fmt<TT>::SB, CB = 2 * SB;
+                uint32_t t0 = 0, t1 = 0, t2 = 0, t3 = 0;
+                if constexpr (TT == 23) {
+                    const uint32_t* tbl = reinterpret_cast<const uint32_t*>(dtc_iq4nl);
+                    t0 = tbl[0]; t1 = tbl[1]; t2 = tbl[2]; t3 = tbl[3];
+                }
+                const uint8_t* rA = sl + g * row_bytes + sbi * SB;
+                const uint8_t* rB = sl + (g + 8) * row_bytes + sbi * SB;
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    const int cch = (wp >> 2) + 4 * j;
+                    if (cch >= nchunk) break;
+                    const uint8_t* const pp[2] = {rA + cch * CB, rB + cch * CB};
+                    half_sb_terms<TT>(acc, pp, n, t, xs[j], t0, t1, t2, t3, P.grid);
+                }
+            });
+            float* rw = gred + wp * 16 * kMaxCols;
+            rw[g * kMaxCols + 2 * t] = acc[0];
+            rw[g * kMaxCols + 2 * t + 1] = acc[1];
+            rw[(g + 8) * kMaxCols + 2 * t] = acc[2];
+            rw[(g + 8) * kMaxCols + 2 * t + 1] = acc[3];
+            cbar();
+            const bool qrel = ps.tile(k) < P_NTQ && (k + 1 >= mine || ps.tile(k + 1) >= P_NTQ);
+            if (!qrel) {
+                if (k + 2 < mine) fill_all(k + 2);
+                asm volatile("cp.async.commit_group;\n" ::: "memory");
+            }
+            if (tid < 16 * kMaxCols) {
+                const int row = tid / kMaxCols, col = tid % kMaxCols;
+                if (col < T) {
+                    const float* rr2 = gred + row * kMaxCols + col;
+                    constexpr int WS = 16 * kMaxCols;
+                    float h[4];
+#pragma unroll
+                    for (int q = 0; q < 4; ++q)
+                        h[q] = (rr2[q * WS] + rr2[(4 + q) * WS]) + (rr2[(8 + q) * WS] + rr2[(12 + q) * WS]);
+                    y[(size_t) col * no + row0 + row] = (h[0] + h[1]) + (h[2] + h[3]);
+                }
+            }
+            if (qrel) {
+                if (!full) ab_jobs_all();
+                else cbar();
+                if (tid == 0) {
+                    redrel(&c[C_PAIR]);
+                    redrel(&c[C_PAIR]);
+                }
+                if (p.rflag != 0 && tid == 0) redrel(&flg[ps.tile(k)]);
+                if (k + 2 < mine) fill_all(k + 2);
+                asm volatile("cp.async.commit_group;\n" ::: "memory");
+            } else {
+                if (p.rflag != 0 && tid == 0 && ps.tile(k) < P_NTQ) redrel(&flg[ps.tile(k)]);
+                if (full && b >= Q3_0 && b < Q3_0 + 40 && k == 1) ab_jobs_all();
+                else cbar();
+            }
+        }
+        asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+        if (tid == 0) {
+            redrel(&c[C_PZ]);
+            redrel(&c[C_PZ]);
+        }
+        cbar();
+    }
+#endif
 
     // ======== stage out tile into smem while rec heads run
+#if __CUDA_ARCH__ >= 900
     if (out_role && !rec_role && tid == 32) out_req(b);
+#else
+    if (out_role && !rec_role) out_req_sm80(b);
+#endif
 
     // ======== rec (conv1d + SiLU + L2 norm + TMA state + recurrence + gated RMSNorm + q8_1)
     for (int hi = 0; hi < n_heads; ++hi) {
@@ -335,11 +481,21 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
             xv[t] = t < T && rg == 1 ? a.qkv[(size_t) t * Cc + cv] : 0.0f;
             zz[t] = 0.0f;
         }
+#if __CUDA_ARCH__ >= 900
         if (tid == 0) {
             pfence();
             mbar_expect_tx(&P.rbar, S * S * 4);
             tma_2d(sm, reinterpret_cast<const CUtensorMap*>(&p.stm), head * S, 0, &P.rbar);
         }
+#else
+        for (int i = tid; i < S * (S / 4); i += CT) {
+            const int r = i >> 5, c4 = i & 31;
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                         ::"r"((uint32_t) __cvta_generic_to_shared(sm + ((size_t) r * S + (size_t) (c4 << 2)) * 4)),
+                         "l"(a.state + (((size_t) r * a.h_v + head) * S + (size_t) (c4 << 2))) : "memory");
+        }
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
         float yq[TM], yk[TM], yv[TM];
 #pragma unroll
         for (int t = 0; t < TM; ++t) {
@@ -385,7 +541,12 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
             if (rank == 0) a.gate[(size_t) ltid * a.h_v + head] = RS_.g[rank][ltid];
             if (rank == 1) a.beta[(size_t) ltid * a.h_v + head] = RS_.b[rank][ltid];
         }
+#if __CUDA_ARCH__ >= 900
         MW(&P.rbar, PB_REC);
+#else
+        asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+        cbar();
+#endif
         float sreg[RPG];
         {
             const float* stile = reinterpret_cast<const float*>(sm);
@@ -393,7 +554,11 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
             for (int r = 0; r < RPG; ++r) sreg[r] = stile[(rg * RPG + r) * S + col];
         }
         cbar();
+#if __CUDA_ARCH__ >= 900
         if (out_role && hi == n_heads - 1 && tid == 32) out_req(b);
+#else
+        if (out_role && hi == n_heads - 1) out_req_sm80(b);
+#endif
         float wsum_t = 0.0f;
         for (int t = 0; t < T; ++t) {
             if (TM > RXT && t == RXT) {
@@ -472,6 +637,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
         const bool oxs = FO != 0 && TM <= RXT ? oxs_fixed : P.geo.ox + T * nb32 * kQ81 <= OFF_PERM;
         const uint8_t* xsm = oxs ? reinterpret_cast<const uint8_t*>(sm + P.geo.ox) : P.lyq;
         float* red = reinterpret_cast<float*>(sm + P.geo.ored);
+#if __CUDA_ARCH__ >= 900
         if (oxs) {
             if (tid == 0) hop_copy(&c[C_REC], R_HV, sm + P.geo.ox, P.lyq, (unsigned) (T * nb32 * kQ81), &P.oxbar);
             MW(&P.oxbar, PB_OX);
@@ -479,10 +645,27 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
             if (tid == 0) spin_ge(&c[C_REC], R_HV);
             cbar();
         }
+#else
+        if (tid == 0) spin_ge(&c[C_REC], R_HV);
+        cbar();
+        if (oxs) {
+            dtc_cp_async_16(reinterpret_cast<uint8_t*>(sm + P.geo.ox), P.lyq, (uint32_t) (T * nb32 * kQ81), tid, CT);
+            asm volatile("cp.async.commit_group;\n" ::: "memory");
+        }
+        asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+        cbar();
+#endif
 #pragma unroll 1
         for (int oj = 0; oj < n_out; ++oj) {
             const int ot = b + oj * G;
+#if __CUDA_ARCH__ >= 900
             MW(&P.ofull, PB_OW);
+#else
+            if (oj > 0) {
+                asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+                cbar();
+            }
+#endif
             const uint8_t* slot = reinterpret_cast<const uint8_t*>(sm);
             if constexpr (Q8_SPLIT2) {
                 if (wp < 8) {
@@ -596,7 +779,11 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
                 }
             }
             cbar();
+#if __CUDA_ARCH__ >= 900
             if (oj + 1 < n_out && tid == 32) out_req(ot + G);
+#else
+            if (oj + 1 < n_out) out_req_sm80(ot + G);
+#endif
             if (tid < 16 * RC) {
                 const int row = tid / RC, col = tid % RC;
                 if (col < T) {
@@ -652,7 +839,7 @@ namespace {
 using namespace mkmid;
 
 struct MidDev {
-    bool checked = false, ok = false;
+    bool checked = false, ok = false, use_tma = false;
     int ctas = 0;
     unsigned* cnt = nullptr;
     float* abv = nullptr;
@@ -737,16 +924,18 @@ void mid_chain_init() {
         return;
     }
     cudaFuncAttributes fa{};
-    const bool arch_ok = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                         strata::cc_major_of(major) >= 9 &&
-                         cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess &&
-                         cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
-                         sms >= kMidMinCtas && optin >= SMEM_MAX &&
-                         mid_tmap_encode_fn() != nullptr &&
-                         cudaFuncGetAttributes(&fa, mid_pick(4, 8, 8, 8)) == cudaSuccess &&
-                         fa.ptxVersion >= 90 && fa.binaryVersion >= 90;
+    const bool dev_ok = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                        cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess &&
+                        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
+                        sms >= kMidMinCtas && optin >= SMEM_MAX &&
+                        cudaFuncGetAttributes(&fa, mid_pick(4, 8, 8, 8)) == cudaSuccess;
+    const int cm = dev_ok ? strata::cc_major_of(major) : 0;
+    const bool bin_tma = dev_ok && fa.ptxVersion >= 90 && fa.binaryVersion >= 90;
+    const bool tma_path = cm >= 8 && bin_tma && mid_tmap_encode_fn() != nullptr;
+    const bool sm80_path = cm >= 8 && !bin_tma && fa.ptxVersion >= 80 && fa.binaryVersion >= 80;
     (void) cudaGetLastError();
-    if (!arch_ok) return;
+    if (!dev_ok || (!tma_path && !sm80_path)) return;
+    d.use_tma = tma_path;
 
     d.ctas = sms < kMidCtas ? sms : kMidCtas;
     if (!wait_abort_try_init()) return;
@@ -755,14 +944,19 @@ void mid_chain_init() {
               cudaMemset(d.cnt, 0, (FLG0 + 2 * NFLG) * 4) == cudaSuccess &&
               cudaMalloc((void**) &d.abv, (size_t) R_HV * 2 * XT * 4) == cudaSuccess &&
               cudaMemcpyToSymbol(mid_mkb_word, &word, sizeof word) == cudaSuccess;
+    auto prep_mid_fn = [&](MFn fn) -> bool {
+        if (cudaFuncSetAttribute((const void*) fn, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_MAX) !=
+            cudaSuccess)
+            return false;
+        int occ = 0;
+        return cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, (const void*) fn, CT, SMEM_MAX) == cudaSuccess &&
+               occ >= 1;
+    };
     for (const int t : {1, 2, 3, 4, XT}) {
         if (!ok) break;
-        ok = cudaFuncSetAttribute((const void*) mid_pick(t, 0, 0, 0), cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                  SMEM_MAX) == cudaSuccess;
-#define X(a, b, c)                                                                                                   \
-    if (ok)                                                                                                          \
-        ok = cudaFuncSetAttribute((const void*) mid_pick(t, a, b, c), cudaFuncAttributeMaxDynamicSharedMemorySize,   \
-                                  SMEM_MAX) == cudaSuccess;
+        ok = prep_mid_fn(mid_pick(t, 0, 0, 0));
+#define X(a, b, c) \
+    if (ok) ok = prep_mid_fn(mid_pick(t, a, b, c));
         MID_TRIPLES
 #undef X
     }
@@ -772,8 +966,8 @@ void mid_chain_init() {
         std::fprintf(stderr, "strata: mid_chain: initialization failed (%s), falling back\n",
                      cudaGetErrorString(cudaGetLastError()));
     } else {
-        std::fprintf(stderr, "strata: mid_chain: persistent GDN kernel ready (N=%d, HV=%d, %d CTAs, %d B smem)\n",
-                     MID_N, MID_HV, d.ctas, SMEM_MAX);
+        std::fprintf(stderr, "strata: mid_chain: persistent GDN kernel ready (N=%d, HV=%d, %d CTAs, %d B smem, %s)\n",
+                     MID_N, MID_HV, d.ctas, SMEM_MAX, d.use_tma ? "tma" : "cp.async");
     }
 }
 
@@ -820,13 +1014,15 @@ void mid_chain(const MidChainArgs& a, void* stream) {
     p.out = a.out ? 1 : 0;
     p.in_place = a.in_place ? 1 : 0;
     p.rflag = a.rec_flags ? 1 : 0;
-    CUtensorMap stm_map;
-    if (!mid_tmap_2d(&stm_map, a.rec.state, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, (uint64_t) R_HV * S, S,
-                     (uint64_t) R_HV * S * 4, S, S)) {
-        std::fprintf(stderr, "strata: mid_chain: state tensor map encode failed\n");
-        std::exit(1);
+    if (d.use_tma) {
+        CUtensorMap stm_map;
+        if (!mid_tmap_2d(&stm_map, a.rec.state, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, (uint64_t) R_HV * S, S,
+                         (uint64_t) R_HV * S * 4, S, S)) {
+            std::fprintf(stderr, "strata: mid_chain: state tensor map encode failed\n");
+            std::exit(1);
+        }
+        std::memcpy(&p.stm, &stm_map, sizeof stm_map);
     }
-    std::memcpy(&p.stm, &stm_map, sizeof stm_map);
     p.par = (unsigned) (a.ord & 1);
     if (a.ord == 0) cudaMemsetAsync(d.cnt, 0, (FLG0 + 2 * NFLG) * 4, (cudaStream_t) stream);
     launch_pdl(mid_pick(a.T, a.type_q, a.type_z, a.type_o), dim3((unsigned) (a.ctas > 0 ? a.ctas : d.ctas)), dim3(CT),

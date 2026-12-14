@@ -24,7 +24,7 @@
 namespace strata::kernels {
 namespace {
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 // dense_tc_tile_block over the tiles of one half: the block's tile i is the half's tile j = blk + i * nblk, which is
 // the projection's tile 32 * (j / 16) + 16 * half + j % 16; every step of a tile matches dense_tc_tile_block. Two tiles
 // in flight per block. early: dependents are released at the start, else once the last tile is read.
@@ -34,7 +34,7 @@ __device__ __forceinline__ void qproj_half_block(int blk, int nblk, int half, bo
                                                  float* y, int n_in, int n_out, int ncols) {
     constexpr int NS = 2;
     constexpr int SB = Fmt<TYPE>::SB, CB = 2 * SB;
-    uint64_t* bar = reinterpret_cast<uint64_t*>(smem);
+    [[maybe_unused]] uint64_t* bar = reinterpret_cast<uint64_t*>(smem);
     float* red = reinterpret_cast<float*>(smem + 128);  // [warp][row][column]
     uint32_t* gw = reinterpret_cast<uint32_t*>(smem + 128 + 8 * 16 * kMaxCols * 4);
     uint8_t* slots = reinterpret_cast<uint8_t*>(gw) + (TYPE == 21 ? 2048 : 0);
@@ -51,20 +51,25 @@ __device__ __forceinline__ void qproj_half_block(int blk, int nblk, int half, bo
     };
     auto issue = [&](int i) {
         const int tile = tile_of(i);
+        const uint32_t bytes = (uint32_t) ((16 * row_bytes + 15) & ~15);
+#if __CUDA_ARCH__ >= 900
         const uint32_t sb = (uint32_t) __cvta_generic_to_shared(slots + (size_t) (i % NS) * ts);
         const uint32_t bb = (uint32_t) __cvta_generic_to_shared(bar + (i % NS));
-        const uint32_t bytes = (uint32_t) ((16 * row_bytes + 15) & ~15);
         if (lane == 0) {
             asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(bb), "r"(bytes) : "memory");
             asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
                          ::"r"(sb), "l"(w + (size_t) tile * tb), "r"(bytes), "r"(bb) : "memory");
         }
+#else
+        dtc_cp_async_16(slots + (size_t) (i % NS) * ts, w + (size_t) tile * tb, bytes, tid, 256);
+#endif
     };
     const uint32_t* grid = nullptr;
     if constexpr (TYPE == 21) {
         for (int i = tid; i < 512; i += 256) gw[i] = iq3s_grid[i];
         grid = gw;
     }
+#if __CUDA_ARCH__ >= 900
     if (wp == 0) {
         if (lane == 0) {
             for (int q = 0; q < NS; ++q)
@@ -75,12 +80,20 @@ __device__ __forceinline__ void qproj_half_block(int blk, int nblk, int half, bo
         for (int i = 0; i < NS && i < mine; ++i) issue(i);
     }
     __syncthreads();
+#else
+    for (int i = 0; i < NS; ++i) {
+        if (i < mine) issue(i);
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
+    }
+    if constexpr (TYPE == 21) __syncthreads();
+#endif
     pdl_wait();
     const uint32_t* tbl = reinterpret_cast<const uint32_t*>(dtc_iq4nl);
     uint32_t t0 = 0, t1 = 0, t2 = 0, t3 = 0;
     if constexpr (TYPE == 23) { t0 = tbl[0]; t1 = tbl[1]; t2 = tbl[2]; t3 = tbl[3]; }
     for (int i = 0; i < mine; ++i) {
         const int row0 = tile_of(i) * 16;
+#if __CUDA_ARCH__ >= 900
         {
             uint32_t done = 0;
             const uint32_t bb = (uint32_t) __cvta_generic_to_shared(bar + (i % NS)), par = (uint32_t) (i / NS) & 1u;
@@ -89,6 +102,10 @@ __device__ __forceinline__ void qproj_half_block(int blk, int nblk, int half, bo
                              " selp.u32 %0, 1, 0, p;\n}" : "=r"(done) : "r"(bb), "r"(par) : "memory");
             } while (!done);
         }
+#else
+        asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+        __syncthreads();
+#endif
         const uint8_t* slot = slots + (size_t) (i % NS) * ts;
         const uint8_t* rowA = slot + g * row_bytes + sbi * SB;
         const uint8_t* rowB = slot + (g + 8) * row_bytes + sbi * SB;
@@ -122,10 +139,15 @@ __device__ __forceinline__ void qproj_half_block(int blk, int nblk, int half, bo
         rw[(g + 8) * kMaxCols + 2 * t + 1] = acc[3];
         if (!early && i == mine - 1) dtc_pdl_launch_dependents();
         __syncthreads();  // the slot is read and the warp sums are in
+#if __CUDA_ARCH__ >= 900
         if (wp == 0 && i + NS < mine) {
             asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
             issue(i + NS);
         }
+#else
+        if (i + NS < mine) issue(i + NS);
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
         if (tid < 16 * kMaxCols) {
             const int row = tid / kMaxCols, col = tid % kMaxCols;
             if (col < ncols) {
@@ -138,6 +160,9 @@ __device__ __forceinline__ void qproj_half_block(int blk, int nblk, int half, bo
         }
         __syncthreads();  // the sums are read
     }
+#if __CUDA_ARCH__ < 900
+    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+#endif
     if (!early && mine == 0) dtc_pdl_launch_dependents();
 }
 #endif
@@ -145,7 +170,7 @@ __device__ __forceinline__ void qproj_half_block(int blk, int nblk, int half, bo
 template <int TYPE>
 __global__ void __launch_bounds__(256) qproj_half_kernel(const uint8_t* __restrict__ w, const uint8_t* x,
                                                          float* y, int n_in, int n_out, int ncols, int half) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     extern __shared__ __align__(128) uint8_t smem_qh[];
     qproj_half_block<TYPE>((int) blockIdx.x, (int) gridDim.x, half, half == 1, smem_qh, w, x, y, n_in, n_out, ncols);
 #elif defined(__CUDA_ARCH__)
@@ -222,7 +247,7 @@ void launch_half(const void* w, const void* x, float* y, int n_in, int n_out, in
 }  // namespace
 
 bool qsa_qproj_half_supported(int type, const void* w, int n_in, int n_out) {
-    if (!dense_tc_enabled() || !dense_tc_supported(type, n_in, n_out, w)) return false;
+    if (!pdl_supported() || !dense_tc_enabled() || !dense_tc_supported(type, n_in, n_out, w)) return false;
     const int sb = sb_of(type);
     if (sb == 0 || n_in % 512 != 0 || n_out % 512 != 0 || ((uintptr_t) w & 15) != 0) return false;
     // dense_tc's whole-tile layout for this shape: more tiles than SMs (not the one-tile path), two tiles in 90 KB,

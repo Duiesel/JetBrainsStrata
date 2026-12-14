@@ -276,7 +276,7 @@ inline bool g_qfuse_hc() {
 #endif
 }
 // P4a (STRATA_QSA_PAR3): 3-branch parallel QSA across priority side streams + qsa_qproj_half + fused pre/post.
-// Default ON on sm_90+ (when dense_tc is enabled); STRATA_QSA_PAR3=0 reverts cleanly.
+// Default ON on sm_80+ (when dense_tc is enabled); STRATA_QSA_PAR3=0 reverts cleanly.
 [[maybe_unused]] inline bool qsa_par3_enabled() {
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
     return false;
@@ -290,7 +290,7 @@ inline bool g_qfuse_hc() {
 #endif
 }
 // STRATA_GRAPH_PRIO: the window graph's kernel nodes keep their capturing stream's
-// priority (side_ / qs_ high, cs_ mid, sh_cs_ low). Defaults ON when STRATA_QSA_PAR3 is active (sm_90+);
+// priority (side_ / qs_ high, cs_ mid, sh_cs_ low). Defaults ON when STRATA_QSA_PAR3 is active (sm_80+);
 // explicit STRATA_GRAPH_PRIO=0/1 overrides, and STRATA_QSA_PAR3=0 reverts it to off.
 [[maybe_unused]] inline bool graph_prio_on() {   // (every HIP caller is guarded off)
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)

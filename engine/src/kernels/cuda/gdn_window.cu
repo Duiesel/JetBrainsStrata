@@ -1,4 +1,4 @@
-// src/kernels/cuda/gdn_window.cu - Single-launch fused GDN recurrence + gated RMSNorm + q8_1 (sm_90+).
+// src/kernels/cuda/gdn_window.cu - Single-launch fused GDN recurrence + gated RMSNorm + q8_1 (sm_80+).
 //
 // Ported/adapted from jesdga95/basalt (MIT License).
 // Built WITHOUT --use_fast_math, matching verify_kernels.cu.
@@ -168,7 +168,7 @@ using GdnClusterPtr = void*;
 using GdnClusterPtr = cg::cluster_group*;
 #endif
 
-#if !GDN_WIN_NO_CLUSTERS
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
 template <int MAXT, int NJ, bool SPLIT, class Smem = RecSmem<NJ, rec_rows(MAXT), SPLIT>>
 __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, int rank, Smem& sm,
                                           GdnClusterPtr cluster) {
@@ -349,7 +349,187 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
 #endif
     }
 }
-#endif  // !GDN_WIN_NO_CLUSTERS
+#endif  // !__CUDA_ARCH__ || __CUDA_ARCH__ >= 800
+
+template <int NJ, int M = 8>
+struct RecSmem512 {
+    float qn[M][S], kn[M][S];
+    float v[4][M][32];
+    float oc[4][M][32];
+    float red_kv[4][RG][32], red_o[4][RG][32];
+    float part[2][M][RG];
+    float g[M], b[M];
+    float wsum[M][4];
+    uint4 wab[2][32 * NJ];
+};
+
+template <int MAXT, int NJ>
+__global__ void __launch_bounds__(4 * S) rec_sm80_kernel(const DecRecArgs a, int T) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+    extern __shared__ __align__(16) uint8_t sm_raw[];
+    auto& sm = *reinterpret_cast<RecSmem512<NJ, rec_rows(MAXT)>*>(sm_raw);
+    const int head = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    const int rank = tid >> 7, ltid = tid & 127;
+    const int rg = ltid >> 5, lane = ltid & 31;
+    const int bid = 8 + rank;
+    const int col = rank * 32 + lane;
+    const int qh = STRATA_GDN_QH(head, a.h_k, a.h_v);
+    const int qk = S * a.h_k;
+    const int value_dim = S * a.h_v;
+    const int C = a.C;
+
+    float s[RPG];
+    const float* base = a.state + ((size_t) (rg * RPG) * a.h_v + head) * S + col;
+    const size_t row_stride = (size_t) a.h_v * S;
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
+    const float* hist = a.state + (size_t) S * a.h_v * S;
+    const int cq = qh * S + ltid, ck = qk + qh * S + ltid, cv = 2 * qk + head * S + col;
+    float wq[4], wk[4], wv[4], hq[3], hk[3], hv[3];
+    if (rank == 0) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            wq[j] = a.conv_w[cq * 4 + j];
+            wk[j] = a.conv_w[ck * 4 + j];
+        }
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            hq[j] = hist[cq * 3 + j];
+            hk[j] = hist[ck * 3 + j];
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) wv[j] = a.conv_w[cv * 4 + j];
+#pragma unroll
+    for (int j = 0; j < 3; ++j) hv[j] = hist[cv * 3 + j];
+
+    for (int i = tid; i < 2 * 32 * NJ; i += 4 * S) {
+        const int r = i / (32 * NJ), k = i % (32 * NJ);
+        const uint4* src = reinterpret_cast<const uint4*>((r ? a.w_beta : a.w_alpha) + (size_t) head * a.n_embd) + k;
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
+                     ::"r"((uint32_t) __cvta_generic_to_shared(&sm.wab[r][k])), "l"(src) : "memory");
+    }
+    asm volatile("cp.async.commit_group;" ::: "memory");
+    const float gam = a.gamma[col];
+    {
+        const float dt = a.dt[head], sa = a.ssm_a[head];
+        asm volatile("cp.async.wait_all;" ::: "memory");
+        __syncthreads();
+        for (int t = rank * RG + rg; t < T; t += 4 * RG) {
+            float al, be;
+            ab_pair<NJ>(a, sm.wab, t, lane, dt, sa, al, be);
+            if (lane == 0) {
+                sm.g[t] = al;
+                sm.b[t] = be;
+            }
+        }
+        __syncthreads();
+    }
+
+    float xq[MAXT], xk[MAXT], xv[MAXT], zz[MAXT];
+#pragma unroll
+    for (int t = 0; t < MAXT; ++t) {
+        xq[t] = (rank == 0 && t < T) ? a.qkv[(size_t) t * C + cq] : 0.0f;
+        xk[t] = (rank == 0 && t < T) ? a.qkv[(size_t) t * C + ck] : 0.0f;
+        xv[t] = (t < T && rg == 1) ? a.qkv[(size_t) t * C + cv] : 0.0f;
+        zz[t] = (t < T && rg == 0) ? a.z[(size_t) t * value_dim + head * S + col] : 0.0f;
+    }
+
+    const bool is_tree = a.tree_parent != nullptr;
+    if (rank == 0) {
+        float yq[MAXT], yk[MAXT];
+#pragma unroll
+        for (int t = 0; t < MAXT; ++t) {
+            if (t >= T) break;
+            yq[t] = is_tree ? conv_silu_tree<MAXT>(hq, wq, xq, t, a.tree_parent) : conv_silu<MAXT>(hq, wq, xq, t);
+            yk[t] = is_tree ? conv_silu_tree<MAXT>(hk, wk, xk, t, a.tree_parent) : conv_silu<MAXT>(hk, wk, xk, t);
+            float sq = yq[t] * yq[t], sk = yk[t] * yk[t];
+            for (int o = 16; o > 0; o >>= 1) {
+                sq += __shfl_xor_sync(0xffffffffu, sq, o);
+                sk += __shfl_xor_sync(0xffffffffu, sk, o);
+            }
+            if (lane == 0) {
+                sm.part[0][t][rg] = sq;
+                sm.part[1][t][rg] = sk;
+            }
+        }
+        asm volatile("bar.sync 8, 128;" ::: "memory");
+        const bool write_qk = gdn_head_owns_qk(head, a.h_k, a.h_v);
+#pragma unroll
+        for (int t = 0; t < MAXT; ++t) {
+            if (t >= T) break;
+            const float ssq = sm.part[0][t][0] + sm.part[0][t][1] + sm.part[0][t][2] + sm.part[0][t][3];
+            const float ssk = sm.part[1][t][0] + sm.part[1][t][1] + sm.part[1][t][2] + sm.part[1][t][3];
+            yq[t] *= rsqrtf(ssq + a.eps);
+            yk[t] *= rsqrtf(ssk + a.eps);
+            sm.qn[t][ltid] = yq[t];
+            sm.kn[t][ltid] = yk[t];
+            if (write_qk) {
+                a.h[(size_t) t * C + cq] = yq[t];
+                a.h[(size_t) t * C + ck] = yk[t];
+            }
+        }
+    }
+    if (rg == 1) {
+#pragma unroll
+        for (int t = 0; t < MAXT; ++t) {
+            if (t >= T) break;
+            const float yv = is_tree ? conv_silu_tree<MAXT>(hv, wv, xv, t, a.tree_parent) : conv_silu<MAXT>(hv, wv, xv, t);
+            sm.v[rank][t][lane] = yv;
+            a.h[(size_t) t * C + cv] = yv;
+        }
+    }
+    if (ltid < T) {
+        if (rank == 0) a.gate[(size_t) ltid * a.h_v + head] = sm.g[ltid];
+        if (rank == 1) a.beta[(size_t) ltid * a.h_v + head] = sm.b[ltid];
+    }
+    __syncthreads();
+
+    float wsum_t = 0.0f;
+    for (int t = 0; t < T; ++t) {
+        const float g = __expf(sm.g[t]);
+        float kv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sm.kn[t][rg * RPG + r], kv);
+        sm.red_kv[rank][rg][lane] = kv;
+        asm volatile("bar.sync %0, 128;" ::"r"(bid) : "memory");
+        const float kv_col = sm.red_kv[rank][0][lane] + sm.red_kv[rank][1][lane] + sm.red_kv[rank][2][lane] +
+                             sm.red_kv[rank][3][lane];
+        const float delta = (sm.v[rank][t][lane] - g * kv_col) * sm.b[t];
+        float o = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) {
+            s[r] = fmaf(g, s[r], sm.kn[t][rg * RPG + r] * delta);
+            o = fmaf(s[r], sm.qn[t][rg * RPG + r], o);
+        }
+        sm.red_o[rank][rg][lane] = o;
+        asm volatile("bar.sync %0, 128;" ::"r"(bid) : "memory");
+        if (rg == 0) {
+            const float oc = (sm.red_o[rank][0][lane] + sm.red_o[rank][1][lane] + sm.red_o[rank][2][lane] +
+                              sm.red_o[rank][3][lane]) *
+                             rsqrtf((float) S);
+            const float sq_part = sq32(oc);
+            sm.oc[rank][t][lane] = oc;
+            if (lane == t) wsum_t = sq_part;
+        }
+    }
+    if (rg == 0 && lane < T) sm.wsum[lane][rank] = wsum_t;
+    __syncthreads();
+    if (rg == 0) {
+#pragma unroll
+        for (int t = 0; t < MAXT; ++t) {
+            if (t >= T) break;
+            const float ss = sm.wsum[t][0] + sm.wsum[t][1] + sm.wsum[t][2] + sm.wsum[t][3];
+            norm_q8(a, t, head, a.h_v, rank, lane, sm.oc[rank][t][lane], ss, gam, zz[t]);
+        }
+    }
+#else
+    (void) a;
+    (void) T;
+    __trap();
+#endif
+}
 
 template <int MAXT, int NJ>
 __global__ void
@@ -370,7 +550,7 @@ __launch_bounds__(S) rec_kernel(const DecRecArgs a, int T) {
 
 template <int MAXT, int NJ>
 __global__ void __launch_bounds__(S) rec_split_kernel(const DecRecArgs a, int T) {
-#if !GDN_WIN_NO_CLUSTERS
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     __shared__ RecSmem<NJ, rec_rows(MAXT), true> sm;
     rec_block<MAXT, NJ, true>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm, nullptr);
 #elif defined(__CUDA_ARCH__)
@@ -399,34 +579,45 @@ __global__ void __launch_bounds__(128) rec_norm_kernel(const DecRecArgs a, int T
         norm_q8(a, t, head, nvl, r, lane, oc[r], ss, a.gamma[32 * r + lane], a.z[base + 32 * r]);
 }
 
-bool gdn_win_sm90_ok() noexcept {
+// Returns 2 for sm_90+ (cluster rec_kernel), 1 for sm_80..89 (single-CTA rec_sm80_kernel), 0 otherwise.
+int gdn_win_mode() noexcept {
     static std::atomic<int> state[64];
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
         (void) cudaGetLastError();
-        return false;
+        return 0;
     }
     int s = state[dev].load(std::memory_order_relaxed);
     if (s == 0) {
-        int major = 0;
+        int major = 0, optin = 0;
         cudaFuncAttributes fa{};
-        const bool ok = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                        strata::cc_major_of(major) >= 9 &&
-                        cudaFuncGetAttributes(&fa, rec_kernel<4, 8>) == cudaSuccess &&
-                        fa.ptxVersion >= 90 && fa.binaryVersion >= 90;
+        int mode = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) {
+            const int cm = strata::cc_major_of(major);
+            if (cm >= 9 && cudaFuncGetAttributes(&fa, rec_kernel<4, 8>) == cudaSuccess &&
+                fa.ptxVersion >= 90 && fa.binaryVersion >= 90) {
+                mode = 2;
+            } else if (cm >= 8 &&
+                       cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess &&
+                       optin >= (int) sizeof(RecSmem512<20, 16>) &&
+                       cudaFuncGetAttributes(&fa, rec_sm80_kernel<4, 8>) == cudaSuccess &&
+                       fa.ptxVersion >= 80 && fa.binaryVersion >= 80) {
+                mode = 1;
+            }
+        }
         (void) cudaGetLastError();
-        s = ok ? 1 : 2;
+        s = mode + 1;   // 1 = unsupported, 2 = sm80, 3 = sm90+
         state[dev].store(s, std::memory_order_relaxed);
     }
-    return s == 1;
+    return s - 1;
 }
 
 template <template <int, int> class K, int NJ, class L>
 void by_rows(int max_t, L launch) {
-    if (max_t <= 2) launch(K<2, NJ>::f);
-    else if (max_t <= 4) launch(K<4, NJ>::f);
-    else if (max_t <= 8) launch(K<8, NJ>::f);
-    else launch(K<16, NJ>::f);
+    if (max_t <= 2) launch(K<2, NJ>{});
+    else if (max_t <= 4) launch(K<4, NJ>{});
+    else if (max_t <= 8) launch(K<8, NJ>{});
+    else launch(K<16, NJ>{});
 }
 
 template <template <int, int> class K, class L>
@@ -439,10 +630,17 @@ void by_width(int n_embd, int max_t, L launch) {
 template <int MAXT, int NJ>
 struct RecK {
     static constexpr auto f = rec_kernel<MAXT, NJ>;
+    static constexpr size_t smem = 0;
+};
+template <int MAXT, int NJ>
+struct RecSm80K {
+    static constexpr auto f = rec_sm80_kernel<MAXT, NJ>;
+    static constexpr size_t smem = sizeof(RecSmem512<NJ, rec_rows(MAXT)>);
 };
 template <int MAXT, int NJ>
 struct SplitK {
     static constexpr auto f = rec_split_kernel<MAXT, NJ>;
+    static constexpr size_t smem = 0;
 };
 
 #endif  // !STRATA_MID_DEV_ONLY
@@ -451,7 +649,7 @@ struct SplitK {
 #ifndef STRATA_MID_DEV_ONLY
 
 bool dec_gdn_rec_supported(int n_embd) {
-    return gdn_win_sm90_ok() && (n_embd == 2048 || n_embd == 2560 || n_embd == 5120);
+    return gdn_win_mode() > 0 && (n_embd == 2048 || n_embd == 2560 || n_embd == 5120);
 }
 
 bool dec_gdn_rec_enabled() {
@@ -459,17 +657,35 @@ bool dec_gdn_rec_enabled() {
         const char* v = std::getenv("STRATA_GDN_FUSED_REC");
         return v == nullptr || std::atoi(v) != 0;
     }();
-    return on && gdn_win_sm90_ok();
+    return on && gdn_win_mode() > 0;
 }
 
 void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
-    if (n_tok < 1 || n_tok > kDecMaxT || !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0) {
+    const int mode = gdn_win_mode();
+    if (n_tok < 1 || n_tok > kDecMaxT || mode == 0 || !(a.n_embd == 2048 || a.n_embd == 2560 || a.n_embd == 5120) ||
+        a.h_k <= 0 || a.h_v % a.h_k != 0) {
         std::fprintf(stderr, "strata: dec_gdn_rec: invalid arguments\n");
         std::exit(1);
     }
-    const dim3 grid((unsigned) (a.h_v * 4)), block(S);
     const cudaStream_t s = (cudaStream_t) stream;
-    by_width<RecK>(a.n_embd, n_tok, [&](auto k) { launch_pdl(k, grid, block, 0, s, a, n_tok); });
+    if (mode >= 2) {
+        const dim3 grid((unsigned) (a.h_v * 4)), block(S);
+        by_width<RecK>(a.n_embd, n_tok, [&](auto k) { launch_pdl(k.f, grid, block, 0, s, a, n_tok); });
+    } else {
+        const dim3 grid((unsigned) a.h_v), block(4 * S);
+        by_width<RecSm80K>(a.n_embd, n_tok, [&](auto k) {
+            if constexpr (k.smem > 48 * 1024) {
+                static std::atomic<bool> attr[64];
+                int dev = 0;
+                cudaGetDevice(&dev);
+                if (dev >= 0 && dev < 64 && !attr[dev].load(std::memory_order_acquire)) {
+                    cudaFuncSetAttribute(k.f, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) k.smem);
+                    attr[dev].store(true, std::memory_order_release);
+                }
+            }
+            k.f<<<grid, block, k.smem, s>>>(a, n_tok);
+        });
+    }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "strata: dec_gdn_rec: %s\n", cudaGetErrorString(e));
@@ -485,7 +701,7 @@ void dec_gdn_rec_split(const DecRecArgs& a, int n_tok, void* stream) {
     }
     const dim3 grid((unsigned) (a.h_v * 4)), block(S);
     const cudaStream_t s = (cudaStream_t) stream;
-    by_width<SplitK>(a.n_embd, n_tok, [&](auto k) { launch_pdl(k, grid, block, 0, s, a, n_tok); });
+    by_width<SplitK>(a.n_embd, n_tok, [&](auto k) { launch_pdl(k.f, grid, block, 0, s, a, n_tok); });
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "strata: dec_gdn_rec_split: %s\n", cudaGetErrorString(e));

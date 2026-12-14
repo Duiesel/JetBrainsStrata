@@ -101,7 +101,7 @@ static_assert(OFF_REC >= 16 * one_row_stride(O_Q8_SMEM_CH * 2 * 272), "rec above
 static_assert(make_geo(14, 14, 14, 8).ox <= OFF_PERM && make_geo(8, 8, 8, 8).ox <= OFF_PERM,
               "8-column red below the tail");
 
-#if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ unsigned ldacq(const unsigned* p) {
     unsigned v;
     asm volatile("ld.acquire.gpu.global.u32 %0,[%1];" : "=r"(v) : "l"(p) : "memory");
@@ -112,8 +112,6 @@ __device__ __forceinline__ void redrel(unsigned* p) {
 }
 __device__ __forceinline__ void cbar() { asm volatile("bar.sync 1, 512;" ::: "memory"); }
 __device__ __forceinline__ void barn(int id, int n) { asm volatile("bar.sync %0, %1;" ::"r"(id), "r"(n) : "memory"); }
-#define mwait(b, p) mid_mkb_mwait(smem_u32(b), p, __LINE__)
-__device__ __forceinline__ void pfence() { asm volatile("fence.proxy.async.shared::cta;" ::: "memory"); }
 
 __device__ __forceinline__ void spin_ge(const unsigned* c, unsigned target) {
     if (ldacq(c) < target) {
@@ -122,6 +120,10 @@ __device__ __forceinline__ void spin_ge(const unsigned* c, unsigned target) {
             if (mid_mkb_now() - t0_ > strata::kernels::kWaitPollNs && mid_mkb_give_up(t0_, 2, __LINE__)) return;
     }
 }
+
+#if __CUDA_ARCH__ >= 900
+#define mwait(b, p) mid_mkb_mwait(smem_u32(b), p, __LINE__)
+__device__ __forceinline__ void pfence() { asm volatile("fence.proxy.async.shared::cta;" ::: "memory"); }
 
 __device__ __forceinline__ void hop_copy(const unsigned* ctr, unsigned target, void* dst, const void* src,
                                          unsigned bytes, uint64_t* bar) {
@@ -149,6 +151,7 @@ __device__ __forceinline__ void bulk_w2s(void* dst, const void* src, unsigned by
     asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1], %2, [%3], %4;"
                  ::"r"(smem_u32(dst)), "l"(src), "r"(bytes), "r"(smem_u32(bar)), "l"(pol) : "memory");
 }
+#endif
 
 __device__ __forceinline__ unsigned ldca32(const void* p) {
     unsigned v;
