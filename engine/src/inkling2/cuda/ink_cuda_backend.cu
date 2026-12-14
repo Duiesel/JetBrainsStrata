@@ -28,6 +28,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <random>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -1393,6 +1394,13 @@ public:
         if (slot == 0 && keep_len >= 0 && (size_t)keep_len < pld_hist_.size()) {
             pld_hist_.resize((size_t)keep_len);
         }
+        if (dspark_ && dspark_->df2 && slot >= 0 && slot < (int)dspark_->df2->hi.size() &&
+            keep_len >= 0 && (int64_t)keep_len < dspark_->df2->hi[slot]) {
+            dspark_->df2->hi[slot] = (int64_t)keep_len;
+            if (dspark_->df2->lo[slot] > dspark_->df2->hi[slot]) {
+                dspark_->df2->lo[slot] = dspark_->df2->hi[slot];
+            }
+        }
         if (!initialized_ || slot < 0 || slot >= max_slots_ || model_.ls_active || !d_sconv_snap_) return;
         if (snap_active_[slot]) {
             const int n_keep = std::max(0, std::min(snap_M_[slot], keep_len - snap_p0_[slot]));
@@ -1999,6 +2007,65 @@ public:
         return strata::core::ink_draft_plain_step(draft_hybrid_now(), ctx_pos, draft_forced_, dev_cc_);
     }
 
+    bool supports_sampled_spec() const noexcept override {
+        return initialized_ && !model_.ls_active && runner_ && dspark_ && dspark_->ready;
+    }
+
+    static int32_t sample_from_topk_keys(
+        const uint64_t* keys,
+        int V,
+        float temperature,
+        int top_k,
+        float top_p,
+        float min_p,
+        std::mt19937_64& rng) {
+        const int K = std::min(std::max(1, top_k), std::min(V, strata::ink::kTopkCand));
+        double p[strata::ink::kTopkCand];
+        int32_t ti[strata::ink::kTopkCand];
+        float tv[strata::ink::kTopkCand];
+        for (int i = 0; i < K; ++i) {
+            int32_t id = strata::ink::ink_topk_key_index(keys[i]);
+            if (id < 0 || id >= V) id = 0;
+            ti[i] = id;
+            tv[i] = strata::ink::ink_topk_key_value(keys[i]);
+        }
+        const double mx = static_cast<double>(tv[0]);
+        const double inv_t = 1.0 / static_cast<double>(temperature);
+        double sum = 0.0;
+        for (int i = 0; i < K; ++i) {
+            p[i] = std::exp((static_cast<double>(tv[i]) - mx) * inv_t);
+            sum += p[i];
+        }
+        if (!(sum > 0.0)) return ti[0];
+        const double inv_sum = 1.0 / sum;
+        for (int i = 0; i < K; ++i) p[i] *= inv_sum;
+        int keep = K;
+        if (min_p > 0.0f) {
+            const double thr = static_cast<double>(min_p) * p[0];
+            keep = 1;
+            while (keep < K && p[keep] >= thr) ++keep;
+        }
+        if (top_p < 1.0f) {
+            double c = 0.0;
+            int k2 = 0;
+            while (k2 < keep) {
+                c += p[k2++];
+                if (c >= static_cast<double>(top_p)) break;
+            }
+            keep = std::max(1, k2);
+        }
+        double z = 0.0;
+        for (int i = 0; i < keep; ++i) z += p[i];
+        std::uniform_real_distribution<double> u(0.0, z);
+        const double r = u(rng);
+        double c = 0.0;
+        for (int i = 0; i < keep; ++i) {
+            c += p[i];
+            if (r <= c) return ti[i];
+        }
+        return ti[keep - 1];
+    }
+
     int dspark_spec_step_greedy(
         int slot,
         int32_t anchor_tok,
@@ -2006,18 +2073,81 @@ public:
         int max_emit,
         int32_t* out_emitted,
         int* out_drafted,
-        std::string& /*err*/) override {
+        std::string& err) override {
+        return dspark_spec_step_impl(
+            slot, anchor_tok, anchor_pos, max_emit,
+            /*sampled=*/false, 0.0f, 1, 1.0f, 0.0f, 0ull, 0ull,
+            out_emitted, out_drafted, err);
+    }
+
+    int dspark_spec_step_sampled(
+        int slot,
+        int32_t anchor_tok,
+        int anchor_pos,
+        int max_emit,
+        float temperature,
+        int top_k,
+        float top_p,
+        float min_p,
+        uint64_t rng_seed,
+        uint64_t rng_offset,
+        int32_t* out_emitted,
+        int* out_drafted,
+        std::string& err) override {
+        if (temperature <= 0.0f) {
+            return dspark_spec_step_impl(
+                slot, anchor_tok, anchor_pos, std::min(max_emit, 16),
+                /*sampled=*/false, 0.0f, 1, 1.0f, 0.0f, 0ull, 0ull,
+                out_emitted, out_drafted, err);
+        }
+        return dspark_spec_step_impl(
+            slot, anchor_tok, anchor_pos, std::min(max_emit, 16),
+            /*sampled=*/true, temperature, top_k, top_p, min_p, rng_seed, rng_offset,
+            out_emitted, out_drafted, err);
+    }
+
+    int dspark_spec_step_impl(
+        int slot,
+        int32_t anchor_tok,
+        int anchor_pos,
+        int max_emit,
+        bool sampled,
+        float temperature,
+        int top_k,
+        float top_p,
+        float min_p,
+        uint64_t rng_seed,
+        uint64_t rng_offset,
+        int32_t* out_emitted,
+        int* out_drafted,
+        std::string& /*err*/) {
         if (!initialized_ || model_.ls_active || !dspark_ || !dspark_->ready || slot != 0 || dspark_slot_ != 0) return 0;
         // the ONE drafter rule, principle 2 (strata/core/ink_draft_rule.hpp): on a hybrid card (experts in host memory) a step from kDraftPlainCtxHybrid tokens of context on is a plain step.
         // Per step, so it follows every request; `--draft on` turns it off; with all experts in VRAM the window governor decides alone.
         if (strata::core::ink_draft_plain_step(draft_hybrid_now(), anchor_pos, draft_forced_, dev_cc_)) return 0;
         const bool dspark_opt = strata::ink::rtx5090::dspark_opt_on() && (runner_->d_tree_anc32 != nullptr);
         const bool deep_tree = (runner_->d_tree_anc32 != nullptr);   // deep verify tree allocated (5090 builder or the 5060 Ti PLD graft)
-        const int want_cap = (deep_tree && anchor_pos + 24 < eff_max_ctx_ && anchor_pos + 24 < dspark_->max_ctx)
-                                 ? std::min(24, runner_->tree_cap)
+        const int cap_limit = sampled ? 16 : 24;
+        const int want_cap = (deep_tree && anchor_pos + cap_limit < eff_max_ctx_ && anchor_pos + cap_limit < dspark_->max_ctx)
+                                 ? std::min(cap_limit, runner_->tree_cap)
                                  : std::min(12, runner_->tree_cap);
         if (anchor_pos <= 0 || anchor_pos + 12 >= eff_max_ctx_ || anchor_pos + 12 >= dspark_->max_ctx || max_emit < 1 || !out_emitted) return 0;
         if (!runner_->ensure_global_kv_cap(anchor_pos + want_cap) || !dspark_->ensure_ctx_cap(anchor_pos + want_cap)) return 0;
+        if (sampled && !topk_.ensure(std::max(64, want_cap))) return 0;
+
+        const int V = model_.man.c.vocab_unpadded;
+        std::mt19937_64 rng((rng_seed ? rng_seed : 0x9e3779b97f4a7c15ull) ^ (rng_offset * 0x9e3779b97f4a7c15ull));
+
+        auto eval_one_sampled = [&](int32_t& tok_out) -> bool {
+            if (!runner_->head_screen_cands(runner_->d_h_norm, topk_)) {
+                runner_->head_logits_full(1);
+                INK_CK(topk_.run(runner_->d_logits, 1, V, runner_->st));
+                INK_CK(cudaStreamSynchronize(runner_->st));
+            }
+            if (topk_.h_fin[0] == 0) return false;
+            tok_out = sample_from_topk_keys(topk_.h_out, V, temperature, top_k, top_p, min_p, rng);
+            return true;
+        };
 
         const bool dpol5090_on = dspark_opt && (runner_->max_slots == 1) && strata::ink::ink_5090_draftpol_on(gpu_id_) && (dspark_->df2 != nullptr);
 
@@ -2048,9 +2178,21 @@ public:
 
             auto run_plain_m1 = [&](double draft_sunk_ms) -> int {
                 auto tp0 = sp_now();
+                if (sampled) {
+                    strata::ink::k_ink_sconv_slot_copy<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
+                        runner_->d_sconv_pool_arr, d_sconv_snap_, 0, runner_->max_slots, true);
+                }
                 runner_->forward_seq(&anchor_tok, anchor_pos, 1, 0, true);
                 int32_t tok_next = 0;
-                runner_->head_argmax_exact(1, &tok_next);
+                if (sampled) {
+                    if (!eval_one_sampled(tok_next)) {
+                        strata::ink::k_ink_sconv_slot_copy<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
+                            runner_->d_sconv_pool_arr, d_sconv_snap_, 0, runner_->max_slots, false);
+                        return 0;
+                    }
+                } else {
+                    runner_->head_argmax_exact(1, &tok_next);
+                }
                 out_emitted[0] = tok_next;
                 dspark_->df2->ingest_seq(runner_->d_taps, 0, anchor_pos, 1);
                 tree_snap_ready_ = false;
@@ -2148,16 +2290,34 @@ public:
             if (sp_log) INK_CK(cudaStreamSynchronize(runner_->st));
             auto st_t2 = sp_now();
             int32_t target_next[strata::ink::kInkMaxTree] = {};
-            runner_->head_argmax_exact(tr.M, target_next);
+            if (sampled) {
+                runner_->head_logits_full(tr.M);
+                INK_CK(topk_.run(runner_->d_logits, tr.M, V, runner_->st));
+                INK_CK(cudaStreamSynchronize(runner_->st));
+            } else {
+                runner_->head_argmax_exact(tr.M, target_next);
+            }
             auto st_t3 = sp_now();
 
-            const int emit_cap = std::min(max_emit, std::min(24, max_nodes_5090));
+            const int emit_cap = std::min(max_emit, std::min(cap_limit, max_nodes_5090));
             int32_t path[strata::ink::kInkMaxTree] = {};
             int n_emit = 0;
             int cur_node = 0;
             while (n_emit < emit_cap) {
+                int32_t tok_next = 0;
+                if (sampled) {
+                    if (topk_.h_fin[cur_node] == 0) {
+                        strata::ink::k_ink_sconv_slot_copy<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
+                            runner_->d_sconv_pool_arr, d_sconv_snap_, 0, runner_->max_slots, false);
+                        return 0;
+                    }
+                    tok_next = sample_from_topk_keys(
+                        topk_.h_out + (size_t)cur_node * strata::ink::kTopkCand,
+                        V, temperature, top_k, top_p, min_p, rng);
+                } else {
+                    tok_next = target_next[cur_node];
+                }
                 path[n_emit] = cur_node;
-                const int32_t tok_next = target_next[cur_node];
                 out_emitted[n_emit++] = tok_next;
                 int next_child = -1;
                 for (int j = cur_node + 1; j < tr.M; ++j) {
@@ -2487,7 +2647,15 @@ public:
             runner_->forward_seq(&anchor_tok, anchor_pos, 1, 0, true);
             auto st_t2 = sp_now();
             int32_t tok_next = 0;
-            runner_->head_argmax_exact(1, &tok_next);
+            if (sampled) {
+                if (!eval_one_sampled(tok_next)) {
+                    strata::ink::k_ink_sconv_slot_copy<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
+                        runner_->d_sconv_pool_arr, d_sconv_snap_, 0, runner_->max_slots, false);
+                    return 0;
+                }
+            } else {
+                runner_->head_argmax_exact(1, &tok_next);
+            }
             auto st_t3 = sp_now();
             out_emitted[0] = tok_next;
             if (opt5060_sp.pld) {
@@ -2511,22 +2679,40 @@ public:
         }
         }
 
-        // 3. Single CUDA-Graph 48-visit tree verify + exact GPU screened argmax (ZERO 6.4 MB logits D2H!)
+        // 3. Single CUDA-Graph 48-visit tree verify + exact GPU screened argmax / top-128 (ZERO 6.4 MB logits D2H!)
         runner_->forward_tree_verify(tr, anchor_pos, 0, true);
         if (sp_log) INK_CK(cudaStreamSynchronize(runner_->st));
         auto st_t2 = sp_now();
         int32_t target_next[strata::ink::kInkMaxTree] = {};
-        runner_->head_argmax_exact(tr.M, target_next);
+        if (sampled) {
+            runner_->head_logits_full(tr.M);
+            INK_CK(topk_.run(runner_->d_logits, tr.M, V, runner_->st));
+            INK_CK(cudaStreamSynchronize(runner_->st));
+        } else {
+            runner_->head_argmax_exact(tr.M, target_next);
+        }
         auto st_t3 = sp_now();
 
-        // 4. Exact greedy tree walk (clamped to min(max_emit, 24 on an sm_120 card with the drafting switches on, else 8); never walks dummy padding nodes >= real_M!)
-        const int emit_cap = std::min(max_emit, dspark_opt ? std::min(24, max_nodes) : (deep_tree ? 24 : 8));
+        // 4. Exact greedy or lossless sampled tree walk (never walks dummy padding nodes >= real_M!)
+        const int emit_cap = std::min(max_emit, dspark_opt ? std::min(cap_limit, max_nodes) : (deep_tree ? cap_limit : 8));
         int32_t path[strata::ink::kInkMaxTree] = {};
         int n_emit = 0;
         int cur_node = 0;
         while (n_emit < emit_cap) {
+            int32_t tok_next = 0;
+            if (sampled) {
+                if (topk_.h_fin[cur_node] == 0) {
+                    strata::ink::k_ink_sconv_slot_copy<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
+                        runner_->d_sconv_pool_arr, d_sconv_snap_, 0, runner_->max_slots, false);
+                    return 0;
+                }
+                tok_next = sample_from_topk_keys(
+                    topk_.h_out + (size_t)cur_node * strata::ink::kTopkCand,
+                    V, temperature, top_k, top_p, min_p, rng);
+            } else {
+                tok_next = target_next[cur_node];
+            }
             path[n_emit] = cur_node;
-            const int32_t tok_next = target_next[cur_node];
             out_emitted[n_emit++] = tok_next;
             int next_child = -1;
             for (int j = cur_node + 1; j < real_M; ++j) {
