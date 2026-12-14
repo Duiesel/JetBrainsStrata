@@ -141,6 +141,19 @@ class TestArchAndVersionParsing(unittest.TestCase):
         with self.assertRaises(bwc.BuildError):
             bwc.sanitize_build_id("///...")
 
+    def test_resolve_build_id_excludes_junie_tags(self):
+        seen: list[list[str]] = []
+
+        def fake_run(cmd, **_kwargs):
+            seen.append(list(cmd))
+            return SimpleNamespace(returncode=0, stdout="v0.2.29-107-g1234abcd\n", stderr="")
+
+        bid = bwc.resolve_build_id(Path("."), runner=fake_run)
+        self.assertEqual(bid, "v0.2.29-107-g1234abcd")
+        self.assertEqual(len(seen), 1)
+        self.assertIn("--exclude", seen[0])
+        self.assertEqual(seen[0][seen[0].index("--exclude") + 1], "junie-*")
+
     def test_native_archs_resolves_nvidia_smi_compute_cap(self):
         def fake_which(name, path=None):
             return r"C:\Windows\System32\nvidia-smi.exe" if name == "nvidia-smi" else None

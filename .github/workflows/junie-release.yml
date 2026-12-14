@@ -24,7 +24,7 @@ on:
         default: "2"
         type: string
       build_id:
-        description: "Optional build identifier (defaults to git describe --tags --always --dirty)"
+        description: "Optional build identifier (defaults to git describe --tags --exclude junie-* --always --dirty)"
         required: false
         default: ""
         type: string
@@ -584,6 +584,19 @@ jobs:
               lines.append(f"- **`{platform_name}`** — CUDA archs: `{cuda_archs}` — Binaries: {binaries}")
 
           lines.extend([
+              "",
+              "### Recommended Launch Flags (`strata_server.py`)",
+              "",
+              "Use `--preset auto` (or explicit `12gb` / `16gb` / `24gb`) with `run-strata.ps1` / `run-strata.sh`, or pass explicit flags:",
+              "",
+              "- **Qwen4-35B-A3B (`UD-Q3_K_XL` + incoai `q4_0-selq4` DFlash2):**",
+              "  - **12 GB:** `--kv-cache int8 --kv-resident 16384 --kv-early-pf on --ple-io direct --resident-experts --exchange-rotate on --resident-shadow-mb 1024 --shadow-bg-d2h 32 --adapt-every 8 --adapt-decay 0.85 --adapt-nowait on --prefill-warm-cache on --draft-vocab en --spec 6`",
+              "  - **16 GB:** same as 12 GB with `--adapt-every 4 --spec 8`",
+              "  - **24+ GB / 32 GB:** `--kv-cache int8 --kv-resident 0 --ple-io direct --draft-vocab en --spec 8`",
+              "- **Inkling-2-Mini (`UD-Q3_K_XL`):**",
+              "  - **12 GB:** `--kv-cache kvq --chunk 1024 --tier-shadow-mb 1024 --tier-bg-d2h 6 --drafting off`",
+              "  - **16 GB:** `--kv-cache kvq --chunk 2048` (+ DSpark or DFlash2 drafter)",
+              "  - **24+ GB / 32 GB:** `--kv-cache fp8 --chunk 4096`",
               "",
               "### SHA-256 Checksums",
               "",

@@ -354,12 +354,12 @@ def resolve_build_id(
     *,
     runner: Callable[..., Any] = subprocess.run,
 ) -> str:
-    """Resolve and sanitize `--build-id` (explicit value or `git describe --tags --always --dirty`)."""
+    """Resolve and sanitize `--build-id` (explicit value or `git describe --tags --exclude junie-* --always --dirty`)."""
     if explicit is not None and str(explicit).strip():
         return sanitize_build_id(explicit)
     try:
         res = runner(
-            ["git", "-C", str(repo), "describe", "--tags", "--always", "--dirty"],
+            ["git", "-C", str(repo), "describe", "--tags", "--exclude", "junie-*", "--always", "--dirty"],
             capture_output=True,
             text=True,
             errors="replace",
