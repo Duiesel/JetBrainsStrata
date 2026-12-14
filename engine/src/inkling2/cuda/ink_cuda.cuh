@@ -240,6 +240,7 @@ enum InkFmt : int {
     FMT_SF4   = 15,
     FMT_MX8   = 16,
     FMT_GGUF_RAW = 20,
+    FMT_GGUF_DN_SF4 = 21,  // GGUF_RAW expert whose NVFP4 (type 40) down matrix was repacked in-place to planar SF4 (outer scale in InkGgufExpertHeader::dn_scale @ body+24)
     FMT_Q8ROW = 100,
     FMT_F32   = 101,
     FMT_BF16  = 102,
@@ -247,6 +248,18 @@ enum InkFmt : int {
     FMT_Q8_0  = 104,   // GGUF Q8_0 table as stored, row by row: [N][K/32] fp16 scales, then [N][K] int8 (the embedding; CUDA backend only)
     FMT_Q8_0F = 105,   // GGUF Q8_0 dense matrix in mma fragment order for k_ink_gemm_q8f (CUDA, sm_80+): see the loader
 };
+
+__device__ __forceinline__ bool ink_dn_is_sf4(uint8_t dn_code) {
+    return dn_code == FMT_SF4 || dn_code == FMT_GGUF_DN_SF4;
+}
+
+__device__ __forceinline__ float ink_dn_sf4_outer(const uint8_t* body, uint8_t dn_code) {
+    if (dn_code == FMT_GGUF_DN_SF4) {
+        return *reinterpret_cast<const float*>(body + 24);
+    }
+    const float2 h23 = *reinterpret_cast<const float2*>(body + 8);
+    return h23.x / h23.y;
+}
 
 __host__ __device__ constexpr int ink_sb_bytes(int fmt) {
     switch (fmt) {

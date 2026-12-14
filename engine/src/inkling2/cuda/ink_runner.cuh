@@ -2458,6 +2458,56 @@ struct InkCudaModel {
                 }
             }
 
+            // Bit-exact in-place repack of NVFP4 (ggml_type 40) down matrices on mixed GGUF_RAW layers -> planar SF4 (FMT_GGUF_DN_SF4).
+            // Identical byte size (1,492,992 B), zero requantization, unlocks RTX 5090 grouped_reg_dn & sm_120a NVFP4 TC.
+            static const bool gguf_dn_sf4_on = [] {
+                const char* e = std::getenv("STRATA_INK_GGUF_DN_SF4");
+                return !(e && e[0] == '0');
+            }();
+            if (gguf_dn_sf4_on) {
+                constexpr size_t kDnRowB = (kInkInter / 64) * 36;
+                constexpr size_t kDnBytes = (size_t)kInkHidden * kDnRowB;
+                std::vector<uint8_t> tmp_dn;
+                for (int r = 0; r < E; ++r) {
+                    if (layer_gu_code[r] != FMT_GGUF_RAW || layer_dn_code[r] != FMT_GGUF_RAW) continue;
+                    auto& b = layer_bodies[r];
+                    const uint32_t doff = layer_dn_off[r];
+                    if (b.size() < sizeof(InkGgufExpertHeader) || b.size() < (size_t)doff + kDnBytes) continue;
+                    InkGgufExpertHeader gh{};
+                    std::memcpy(&gh, b.data(), sizeof(gh));
+                    if (gh.dn_type != 40u) continue;
+                    if (tmp_dn.size() != kDnBytes) tmp_dn.resize(kDnBytes);
+                    const uint8_t* src = b.data() + doff;
+                    uint8_t* w2_p = tmp_dn.data();
+                    uint8_t* w2_s = w2_p + (size_t)kInkHidden * (kInkInter / 2);
+                    for (size_t row = 0; row < (size_t)kInkHidden; ++row) {
+                        const uint8_t* sr = src + row * kDnRowB;
+                        uint8_t* dp = w2_p + row * (kInkInter / 2);
+                        uint8_t* ds = w2_s + row * (kInkInter / 16);
+                        for (size_t blk = 0; blk < (size_t)(kInkInter / 64); ++blk) {
+                            const uint8_t* sb = sr + blk * 36;
+                            for (size_t s = 0; s < 4; ++s) ds[blk * 4 + s] = sb[s] & 0x7Fu;
+                            const uint8_t* qs = sb + 4;
+                            uint8_t* out = dp + blk * 32;
+                            for (size_t s = 0; s < 4; ++s) {
+                                const uint8_t* sq = qs + s * 8;
+                                uint8_t* so = out + s * 8;
+                                so[0] = (uint8_t)((sq[0] & 0x0Fu) | ((sq[1] & 0x0Fu) << 4));
+                                so[1] = (uint8_t)((sq[2] & 0x0Fu) | ((sq[3] & 0x0Fu) << 4));
+                                so[2] = (uint8_t)((sq[4] & 0x0Fu) | ((sq[5] & 0x0Fu) << 4));
+                                so[3] = (uint8_t)((sq[6] & 0x0Fu) | ((sq[7] & 0x0Fu) << 4));
+                                so[4] = (uint8_t)(((sq[0] >> 4) & 0x0Fu) | (sq[1] & 0xF0u));
+                                so[5] = (uint8_t)(((sq[2] >> 4) & 0x0Fu) | (sq[3] & 0xF0u));
+                                so[6] = (uint8_t)(((sq[4] >> 4) & 0x0Fu) | (sq[5] & 0xF0u));
+                                so[7] = (uint8_t)(((sq[6] >> 4) & 0x0Fu) | (sq[7] & 0xF0u));
+                            }
+                        }
+                    }
+                    std::memcpy(b.data() + doff, tmp_dn.data(), kDnBytes);
+                    layer_dn_code[r] = FMT_GGUF_DN_SF4;
+                }
+            }
+
             // Upload layer's experts to owning GPU stage / EP2 / Host hybrid (updating PR#6593 sk_gu_mask / sk_dn_mask!)
             auto mark_info = [](InkLayerMoeInfo& mi, uint8_t gu_code, uint8_t dn_code) {
                 if ((gu_code == FMT_SF4 || gu_code == FMT_MX8) && dn_code != gu_code) mi.mixed_gu_dn = true;
@@ -2468,7 +2518,9 @@ struct InkCudaModel {
                     mi.has_sk = true;
                     if (gu_code < 32) mi.sk_gu_mask |= (1u << gu_code);
                 }
-                if (dn_code != FMT_SF4 && dn_code != FMT_MX8 && dn_code != FMT_GGUF_RAW && dn_code < 32) {
+                if (dn_code == FMT_GGUF_DN_SF4) {
+                    mi.has_gguf_dn_sf4 = true;
+                } else if (dn_code != FMT_SF4 && dn_code != FMT_MX8 && dn_code != FMT_GGUF_RAW && dn_code < 32) {
                     mi.has_sk = true;
                     mi.sk_dn_mask |= (1u << dn_code);
                 }

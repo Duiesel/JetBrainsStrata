@@ -2888,14 +2888,13 @@ __global__ void __launch_bounds__(256) k_ink_moe_dn_m1_l1(
     if (slot >= kInkTopK || pair_r >= kInkHidden / 2) return;
 
     const InkExpertDev ed = experts[topk_idx[slot]];
-    if (ed.tier > 1 || (ed.dn_code != FMT_SF4 && ed.dn_code != FMT_MX8)) return;
+    if (ed.tier > 1 || (!ink_dn_is_sf4(ed.dn_code) && ed.dn_code != FMT_MX8)) return;
     const uint8_t* body = sec4_base + ed.body_off;
     const __half2* hr = h_h2 + (size_t)slot * (kInkInter / 2);
     float y0 = 0.0f, y1 = 0.0f;
 
-    if (ed.dn_code == FMT_SF4) {
-        const float2 h23 = *reinterpret_cast<const float2*>(body + 8);
-        const float w_outer = h23.x / h23.y;
+    if (ink_dn_is_sf4(ed.dn_code)) {
+        const float w_outer = ink_dn_sf4_outer(body, ed.dn_code);
         constexpr size_t W_P_ROW = kInkInter / 2;
         constexpr size_t W_S_ROW = kInkInter / 16;
         const uint8_t* base_p = body + ed.dn_off;
@@ -3197,7 +3196,7 @@ __global__ void __launch_bounds__(256) k_moe_sf4_grouped_reg_dn(
     const int row0 = tb.off[e];
     const int n_total = tb.cnt[e];
     const InkExpertDev ed = experts[e];
-    if (ed.tier > 1 || ed.dn_code != FMT_SF4) return;
+    if (ed.tier > 1 || !ink_dn_is_sf4(ed.dn_code)) return;
 
     const int tid    = threadIdx.x;
     const int sub    = tid >> 4;           // 0..15 row-pairs/CTA
@@ -3206,8 +3205,7 @@ __global__ void __launch_bounds__(256) k_moe_sf4_grouped_reg_dn(
     const bool valid_r = (pair_r < kInkHidden / 2);
 
     const uint8_t* body = sec4_base + ed.body_off;
-    const float2 h23 = *reinterpret_cast<const float2*>(body + 8);
-    const float w_outer = h23.x / h23.y;
+    const float w_outer = ink_dn_sf4_outer(body, ed.dn_code);
     constexpr size_t W_P_ROW = kInkInter / 2;
     constexpr size_t W_S_ROW = kInkInter / 16;
     const uint8_t* base_p = body + ed.dn_off;
@@ -3842,9 +3840,14 @@ inline void launch_ink_moe_rtx5090(
     // switching to Blackwell hardware Bk128 NVFP4 Tensor Cores (pf=0, 932/932 PDL overlap) for wide M = 9..16 PLD / 2-block chains!
     const bool use_grp_reg = dpol_fast && M >= 2 && M <= 8 &&
                              d_scratch_h2 != nullptr && info.has_sf4 && !info.has_mx8 && !info.has_sk && !info.has_gguf;
+    const bool use_gguf_sf4_dn = dpol_fast && M >= 1 && M <= 8 &&
+                                 d_scratch_h2 != nullptr && info.has_gguf && info.has_gguf_dn_sf4 && info.gguf_dn_t == 40u &&
+                                 !info.has_sf4 && !info.has_mx8 && !info.has_sk;
     const bool use_sm120_tc_m = dpol_fast && !use_grp_reg && sm120::available() && M >= 9 && M <= 16 &&
                                 !rtx5090::exact_mode_on() && !info.has_sk && !info.has_gguf && info.has_sf4;
-    const bool use_fused_rtr_bin = (use_grp_reg || use_sm120_tc_m) && M >= 2 && M <= 16 && w_router_h2 != nullptr && !rtx5090::exact_mode_on();
+    const bool use_fused_rtr_bin = ((use_grp_reg || use_sm120_tc_m) && M >= 2 && M <= 16 ||
+                                    (dpol_fast && info.has_gguf && M >= 1 && M <= 16)) &&
+                                   w_router_h2 != nullptr && !rtx5090::exact_mode_on();
     Sm120MoeSel pre_sel;
     if (use_grp_reg) {
         const size_t x_pairs = (size_t)M * (kInkHidden / 2);
@@ -3862,7 +3865,7 @@ inline void launch_ink_moe_rtx5090(
         else if (M <= 8) k_ink_router_gemv_fp16<8><<<kInkExperts, 128, 0, st>>>(x_f32, w_router_h2, ws.r_logits, M);
         else             k_ink_router_gemv_fp16<16><<<kInkExperts, 128, 0, st>>>(x_f32, w_router_h2, ws.r_logits, M);
         if (use_fused_rtr_bin) {
-            const int fused_tr = use_grp_reg ? 8 : pre_sel.tile_rows;
+            const int fused_tr = use_sm120_tc_m ? pre_sel.tile_rows : ((info.has_gguf && M > 8) ? 16 : 8);
             k_ink_router_topk8_bin_fused<<<2, 256, 0, st>>>(
                 experts, sec4_base, ws.r_logits, gate_b, ws.topk_idx, ws.topk_w, route_scale, M, fused_tr, ws.tb);
         } else {
@@ -3900,6 +3903,26 @@ inline void launch_ink_moe_rtx5090(
         k_moe_sf4_grouped_reg_gu<<<dim3(kInkInter / 16, max_act), 256, 0, st>>>(sec4_base, experts, ws.tb, x_h2, h_h2);
         ink_moe_mark(2);
         k_moe_sf4_grouped_reg_dn<<<dim3((kInkHidden / 2) / 16, max_act), 256, 0, st>>>(sec4_base, experts, ws.tb, h_h2, ws.topk_w, ws.y_pair);
+        ink_moe_mark(3);
+    } else if (use_gguf_sf4_dn) {
+        if (!use_fused_rtr_bin) {
+            k_ink_moe_bin<<<1, 128, 0, st>>>(experts, ws.topk_idx, M, 8, ws.tb);
+        }
+        ink_moe_mark(1);
+        const int P = M * kInkTopK;
+        const int max_act = std::min(P, kInkExperts);
+        const int nblk_x = M * (kInkHidden / 32);
+        k_ink_quant_q8_1_g32<<<(nblk_x + 7) / 8, 256, 0, st>>>(x_f32, ws.xq_g32, M, kInkHidden);
+        dim3 g_gu(kInkInter / 4, max_act);
+        if (M == 1) {
+            launch_gu_gguf_spec<1>(g_gu, st, info.gguf_gu_t, sec4_base, experts, ws.tb, ws.xq_g32, x_f32, ws.h_f32, 0);
+        } else {
+            launch_gu_gguf_spec<2>(g_gu, st, info.gguf_gu_t, sec4_base, experts, ws.tb, ws.xq_g32, x_f32, ws.h_f32, 0);
+        }
+        ink_moe_mark(4);
+        const size_t h_pairs = (size_t)P * (kInkInter / 2);
+        k_ink_f32_to_h2<<<(h_pairs + 255) / 256, 256, 0, st>>>(ws.h_f32, d_scratch_h2, h_pairs);
+        k_moe_sf4_grouped_reg_dn<<<dim3((kInkHidden / 2) / 16, max_act), 256, 0, st>>>(sec4_base, experts, ws.tb, d_scratch_h2, ws.topk_w, ws.y_pair);
         ink_moe_mark(3);
     } else {
     // 2b. Bin + Dispatch SF4 & MX8 Experts (sm_120 NVFP4/MX8 TC for M>=2 — or M>=1 when M1_TC=1 — when !EXACT!)
@@ -3939,7 +3962,7 @@ inline void launch_ink_moe_rtx5090(
         }
         if (do_atomic) return;
     } else {
-        launch_ink_moe_dispatch_only(st, sec4_base, experts, info, x_f32, M, ws, force_exact_dec, false);
+        launch_ink_moe_dispatch_only(st, sec4_base, experts, info, x_f32, M, ws, force_exact_dec, false, use_fused_rtr_bin);
     }
     }
 

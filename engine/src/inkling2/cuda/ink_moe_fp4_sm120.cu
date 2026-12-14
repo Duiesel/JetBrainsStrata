@@ -331,14 +331,19 @@ __global__ void __launch_bounds__(kNT) k_moe_sf4_tc(
         const int e = tl.x;
         const int row0 = tl.y;
         const InkExpertDev ed = experts[e];
-        if ((GU ? ed.gu_code : ed.dn_code) != FMT_SF4) continue;
+        if (GU ? (ed.gu_code != FMT_SF4) : !ink_dn_is_sf4(ed.dn_code)) continue;
         const int nrows = min(TR, tb.off[e + 1] - row0);
         if (nrows <= 0) continue;
 
         const uint8_t* body = sec4_base + ed.body_off;
-        float hdr[4];
-        memcpy(hdr, body, 16);
-        const float w_outer = GU ? (hdr[0] / hdr[1]) : (hdr[2] / hdr[3]);
+        float w_outer;
+        if constexpr (GU) {
+            float hdr[2];
+            memcpy(hdr, body, 8);
+            w_outer = hdr[0] / hdr[1];
+        } else {
+            w_outer = ink_dn_sf4_outer(body, ed.dn_code);
+        }
 
         const uint8_t* base_p = GU ? (body + 16) : (body + ed.dn_off);
         const uint8_t* base_s = base_p + (size_t)ROWS_N * W_P_ROW;
@@ -634,14 +639,19 @@ __global__ void __launch_bounds__(kNT) k_moe_sf4_tc_tr128_s(
         const int e = tl.x;
         const int row0 = tl.y;
         const InkExpertDev ed = experts[e];
-        if ((GU ? ed.gu_code : ed.dn_code) != FMT_SF4) continue;
+        if (GU ? (ed.gu_code != FMT_SF4) : !ink_dn_is_sf4(ed.dn_code)) continue;
         const int nrows = min(TR, tb.off[e + 1] - row0);
         if (nrows <= 0) continue;
 
         const uint8_t* body = sec4_base + ed.body_off;
-        float hdr[4];
-        memcpy(hdr, body, 16);
-        const float w_outer = GU ? (hdr[0] / hdr[1]) : (hdr[2] / hdr[3]);
+        float w_outer;
+        if constexpr (GU) {
+            float hdr[2];
+            memcpy(hdr, body, 8);
+            w_outer = hdr[0] / hdr[1];
+        } else {
+            w_outer = ink_dn_sf4_outer(body, ed.dn_code);
+        }
 
         const uint8_t* base_p = GU ? (body + 16) : (body + ed.dn_off);
         const uint8_t* base_s = base_p + (size_t)ROWS_N * W_P_ROW;

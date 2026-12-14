@@ -589,6 +589,18 @@ inline void eval_gguf_raw_batch_h(
 
     // 2. Down projection [D, I]
     if (wait_down) wait_down(wait_ctx);
+    if (em.dn_code == FMT_GGUF_DN_SF4) {
+        const uint8_t* bp = body + em.dn_off;
+        const uint8_t* bs = bp + (size_t)D * (I / 2);
+        for (int r = 0; r < D; ++r) {
+            const uint8_t* rp = bp + (size_t)r * (I / 2);
+            const uint8_t* rs = bs + (size_t)r * (I / 16);
+            for (int t = 0; t < T; ++t) {
+                ys[t][r] = dot_sf4_row_h(rp, rs, hdr.dn_scale, act[t], I);
+            }
+        }
+        return;
+    }
     {
         const auto qt = static_cast<strata::quant::Type>(hdr.dn_type);
         const auto* ti = strata::quant::type_info(qt);
@@ -1068,6 +1080,14 @@ inline void expert_phase2(const InkHostExpertMeta& em, const uint8_t* body, cons
     if (em.gu_code == FMT_GGUF_RAW || em.dn_code == FMT_GGUF_RAW) {
         InkGgufExpertHeader hdr{};
         std::memcpy(&hdr, body, sizeof(hdr));
+        if (em.dn_code == FMT_GGUF_DN_SF4) {
+            const uint8_t* bp = body + em.dn_off;
+            const uint8_t* bs = bp + (size_t)D * (I / 2);
+            for (int r = r0; r < r1; ++r) {
+                y_out[r] = dot_sf4_row_h(bp + (size_t)r * (I / 2), bs + (size_t)r * (I / 16), hdr.dn_scale, act, I);
+            }
+            return;
+        }
         const auto arith = strata::quant::default_arith();
         const auto qt = static_cast<strata::quant::Type>(hdr.dn_type);
         const auto* ti = strata::quant::type_info(qt);
