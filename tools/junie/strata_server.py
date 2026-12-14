@@ -624,6 +624,7 @@ _QWEN4_ONLY_FLAGS: tuple[tuple[str, str], ...] = (
     ("adapt_every", "--adapt-every"),
     ("adapt_decay", "--adapt-decay"),
     ("adapt_nowait", "--adapt-nowait"),
+    ("prefill_warm_cache", "--prefill-warm-cache"),
     ("draft_vocab", "--draft-vocab"),
     ("spec", "--spec"),
 )
@@ -995,6 +996,7 @@ def build_qwen4_config(
         ("adapt_every", "--adapt-every"),
         ("adapt_decay", "--adapt-decay"),
         ("adapt_nowait", "--adapt-nowait"),
+        ("prefill_warm_cache", "--prefill-warm-cache"),
     ):
         val = getattr(args, attr, None)
         if val is not None:
@@ -1435,6 +1437,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--adapt-every", type=int, default=None, metavar="INT", help="(Qwen4) Adaptive expert tier cadence in decode windows (e.g. 1 with rolling shadow pool).")
     ap.add_argument("--adapt-decay", type=float, default=None, metavar="FLOAT", help="(Qwen4) Adaptive expert tier EMA decay per round (e.g. 0.85 with --adapt-every 1).")
     ap.add_argument("--adapt-nowait", choices=("on", "off"), default=None, help="(Qwen4) Let the next verify window start before adaptive copies land (STRATA_ADAPT_NOWAIT=1|0).")
+    ap.add_argument("--prefill-warm-cache", choices=("on", "off"), default=None, help="(Qwen4) Seed expert cache and lent slots from prefill routing (STRATA_PREFILL_WARM_CACHE=1|0).")
     ap.add_argument("--draft-vocab", default=None, metavar="NAME|PATH", help="(Qwen4, with DFlash2) Draft vocabulary subset: default, en (40k tokens, -107 MiB VRAM & faster draft), latin, cyrillic, fr, arabic, or file path.")
     ap.add_argument("--spec", type=int, default=None, metavar="INT", help="(Qwen4) Speculative draft window width (e.g. 6 on 12 GB, 8 on 16/32 GB; default 6 for DFlash2).")
     ap.add_argument("--parallel", type=int, default=None, metavar="INT", help="Concurrent request slots.")
@@ -1620,11 +1623,13 @@ def apply_preset_defaults(
             if eff.shadow_bg_d2h is None:
                 eff.shadow_bg_d2h = 32
             if eff.adapt_every is None:
-                eff.adapt_every = 1
+                eff.adapt_every = 8 if tier == "12gb" else 4
             if eff.adapt_decay is None:
                 eff.adapt_decay = 0.85
             if eff.adapt_nowait is None:
                 eff.adapt_nowait = "on"
+            if eff.prefill_warm_cache is None:
+                eff.prefill_warm_cache = "on"
         else:
             if eff.kv_resident is None:
                 eff.kv_resident = 0

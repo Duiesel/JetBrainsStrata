@@ -377,6 +377,12 @@ public:
         return p->lm_mid_;
     }
 
+    /// Recency-decayed per-(layer, expert) routing histogram accumulated during prefill chunks
+    /// (for prefill-warmed expert cache seeding, STRATA_PREFILL_WARM_CACHE).
+    void clear_route_hist();
+    const std::vector<float>& route_hist() const;
+    bool has_route_hist() const;
+
 private:
     static uint64_t bytes_needed_impl(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
                                       bool owned_pages, bool src, int64_t tail = -1);

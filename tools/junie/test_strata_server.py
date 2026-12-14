@@ -750,6 +750,7 @@ class TestQwen4ConfigSynthesis(unittest.TestCase):
                     "--adapt-every", "1",
                     "--adapt-decay", "0.85",
                     "--adapt-nowait", "on",
+                    "--prefill-warm-cache", "on",
                 ]
             )
             args = cfg["args"]
@@ -769,6 +770,7 @@ class TestQwen4ConfigSynthesis(unittest.TestCase):
                 ("--adapt-every", "1"),
                 ("--adapt-decay", "0.85"),
                 ("--adapt-nowait", "on"),
+                ("--prefill-warm-cache", "on"),
             ):
                 self.assertIn(flag, args)
                 self.assertEqual(args[args.index(flag) + 1], val)
@@ -1578,15 +1580,19 @@ class TestPresetAndAutoPrepare(unittest.TestCase):
             self.assertEqual(ea_16[ea_16.index("--kv-resident") + 1], "16384")
             self.assertIn("--resident-experts", ea_16)
             self.assertEqual(ea_16[ea_16.index("--ple-io") + 1], "direct")
+            self.assertEqual(ea_16[ea_16.index("--adapt-every") + 1], "4")
+            self.assertEqual(ea_16[ea_16.index("--prefill-warm-cache") + 1], "on")
             self.assertEqual(ea_16[ea_16.index("--spec") + 1], "8")
             self.assertIn("--mtp-draft-vocab", ea_16)
             self.assertTrue(ea_16[ea_16.index("--mtp-draft-vocab") + 1].endswith("draft_vocab_en.bin"))
 
-            # 12 GB preset -> spec 6
+            # 12 GB preset -> spec 6, adapt-every 8, prefill-warm-cache on
             args_12 = strata_server.build_parser().parse_args(["--model", str(bundle), "--draft-model", str(df2)])
             eff_12 = strata_server.apply_preset_defaults(args_12, "qwen4", "12gb", layout, has_dflash2=True)
             cfg_12 = strata_server.build_qwen4_config(eff_12, detected, layout)
             self.assertEqual(cfg_12["args"][cfg_12["args"].index("--spec") + 1], "6")
+            self.assertEqual(cfg_12["args"][cfg_12["args"].index("--adapt-every") + 1], "8")
+            self.assertEqual(cfg_12["args"][cfg_12["args"].index("--prefill-warm-cache") + 1], "on")
 
             # 24/32 GB preset -> full VRAM kv-resident 0, no resident-experts, spec 8
             args_32 = strata_server.build_parser().parse_args(["--model", str(bundle), "--draft-model", str(df2)])

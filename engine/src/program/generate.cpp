@@ -858,6 +858,7 @@ struct Options {
     int64_t resident_shadow_mb = -1;   ///< STRATA_RESIDENT_SHADOW_MB override (-1: default/env, 0: off, >0: MiB)
     int shadow_bg_d2h = -1;            ///< STRATA_SHADOW_BG_D2H override (-1: default/env, 0: off, >0: experts/round)
     int adapt_nowait = -1;             ///< STRATA_ADAPT_NOWAIT override (-1: default/env, 0: off, 1: on)
+    int prefill_warm_cache = -1;       ///< STRATA_PREFILL_WARM_CACHE override (-1: default/env, 0: off, 1: on)
     bool kv_grow = false;              ///< the elastic K/V (--kv-grow, STRATA_KV_GROW=1; kvg_ensure)
     std::string dump_residual;
     /// The head input, `bb.mixed`.  It exists so the head can be SPLIT: steps 1-4 (the per-stream norm, the two
@@ -1585,6 +1586,8 @@ void usage() {
                  "                       0=off; STRATA_SHADOW_BG_D2H=N)\n"
                  "  --adapt-nowait on|off  let the next verify window start before adaptive copies land (default off;\n"
                  "                       evictions sync to device table first; STRATA_ADAPT_NOWAIT=1|0)\n"
+                 "  --prefill-warm-cache on|off  seed the expert cache and lent slots from prefill routing (default on;\n"
+                 "                       STRATA_PREFILL_WARM_CACHE=1|0)\n"
                  "  --ram-keep-gib W     RAM to leave free for your own work, in GiB (default 0; STRATA_RAM_KEEP_GIB is the\n"
                  "                       same).  The expert arena is used only if W GiB stay available after it; otherwise\n"
                  "                       the hottest experts are kept in a RAM copy that leaves max(W, 8 GiB on Windows /\n"
@@ -4591,7 +4594,7 @@ int main(int argc, char** argv) {
             if (const char* v = std::getenv("STRATA_RESIDENT_HEADROOM_GIB"); v != nullptr && std::atof(v) >= 0.0)
                 o.resident_headroom = (uint64_t) (std::atof(v) * 1073741824.0);
         }
-        else if (a == "--exchange-rotate" || a == "--resident-shadow-mb" || a == "--shadow-bg-d2h" || a == "--adapt-nowait") {
+        else if (a == "--exchange-rotate" || a == "--resident-shadow-mb" || a == "--shadow-bg-d2h" || a == "--adapt-nowait" || a == "--prefill-warm-cache") {
             if (a == "--exchange-rotate") {
                 const std::string v = next("--exchange-rotate");
                 if (v == "on" || v == "1" || v == "true") o.exchange_rotate = 1;
@@ -4603,11 +4606,16 @@ int main(int argc, char** argv) {
             } else if (a == "--shadow-bg-d2h") {
                 o.shadow_bg_d2h = std::atoi(next("--shadow-bg-d2h"));
                 if (o.shadow_bg_d2h < 0) { std::fprintf(stderr, "strata generate: --shadow-bg-d2h must be >= 0\n"); return 2; }
-            } else {
+            } else if (a == "--adapt-nowait") {
                 const std::string v = next("--adapt-nowait");
                 if (v == "on" || v == "1" || v == "true") o.adapt_nowait = 1;
                 else if (v == "off" || v == "0" || v == "false") o.adapt_nowait = 0;
                 else { std::fprintf(stderr, "strata generate: --adapt-nowait expects on|off|1|0, got '%s'\n", v.c_str()); return 2; }
+            } else {
+                const std::string v = next("--prefill-warm-cache");
+                if (v == "on" || v == "1" || v == "true") o.prefill_warm_cache = 1;
+                else if (v == "off" || v == "0" || v == "false") o.prefill_warm_cache = 0;
+                else { std::fprintf(stderr, "strata generate: --prefill-warm-cache expects on|off|1|0, got '%s'\n", v.c_str()); return 2; }
             }
         }
         else if (a == "--ram-keep-gib") {
@@ -5623,6 +5631,7 @@ int main(int argc, char** argv) {
         if (o.resident_shadow_mb >= 0) set_env_kv("STRATA_RESIDENT_SHADOW_MB", std::to_string(o.resident_shadow_mb));
         if (o.shadow_bg_d2h >= 0) set_env_kv("STRATA_SHADOW_BG_D2H", std::to_string(o.shadow_bg_d2h));
         if (o.adapt_nowait >= 0) set_env_kv("STRATA_ADAPT_NOWAIT", o.adapt_nowait ? "1" : "0");
+        if (o.prefill_warm_cache >= 0) set_env_kv("STRATA_PREFILL_WARM_CACHE", o.prefill_warm_cache ? "1" : "0");
     }
     // Prompt lookup (the suffix drafter, on by default): the MTP keeps its --spec windows and a lookup window may be
     // up to 2 tokens longer; the draft policy (strata/spec/draft_policy.hpp) takes one only where it pays. Code
@@ -17514,6 +17523,96 @@ int main(int argc, char** argv) {
             }
         };
 
+        int prefill_warm_burst = 0;   // STRATA_PREFILL_WARM_CACHE: initial fast adapt rounds to warm non-lent slots on cold start
+        bool prefill_warm_had_decode = false;
+        static const bool prefill_warm_cache_on = [] {
+            const char* v = std::getenv("STRATA_PREFILL_WARM_CACHE");
+            return v == nullptr || v[0] != '0';
+        }();
+        auto warm_cache_from_prefill = [&](PfPart& p) {
+            if (!prefill_warm_cache_on || g_deterministic || o.batch > 1 || o.no_pool || o.prefill_head_alias ||
+                o.vram_elastic || kvg.on || !stages.empty() || multi_gpu || peer.valid() || remote_caches ||
+                d_res == nullptr || p.cache != &xcache || srcp != &src || !sp.has_route_hist())
+                return;
+            const auto& hist = sp.route_hist();
+            const size_t n_all = (size_t) g.n_layers * (size_t) g.n_expert;
+            if (hist.size() != n_all || host_res.size() != n_all) {
+                sp.clear_route_hist();
+                return;
+            }
+            const bool has_usage = (drive.d.usage.size() == n_all);
+            const bool cold_start = !prefill_warm_had_decode;
+            prefill_warm_had_decode = true;
+            std::vector<float> pf_u(n_all, 0.0f);
+            for (int64_t l = 0; l < g.n_layers; ++l) {
+                const size_t base = (size_t) l * (size_t) g.n_expert;
+                float hmax = 0.0f;
+                for (int64_t e = 0; e < g.n_expert; ++e)
+                    if (hist[base + (size_t) e] > hmax) hmax = hist[base + (size_t) e];
+                if (hmax <= 0.0f) continue;
+                const float inv = 12.0f / hmax;
+                for (int64_t e = 0; e < g.n_expert; ++e) {
+                    const float u = hist[base + (size_t) e] * inv;
+                    pf_u[base + (size_t) e] = u;
+                    if (has_usage) {
+                        float& dst = drive.d.usage[base + (size_t) e];
+                        dst = cold_start ? u : std::max(dst, 0.5f * u);
+                    }
+                }
+            }
+            if (has_usage && cold_start) prefill_warm_burst = 4;
+            size_t total_lent = p.lent.size(), reassigned = 0;
+            if (!p.lent.empty()) {
+                const bool comp = src.complement_ready();
+                std::vector<std::vector<size_t>> by_layer((size_t) g.n_layers);
+                for (size_t k = 0; k < p.lent.size(); ++k) {
+                    const int32_t old_idx = p.lent[k].first;
+                    const int32_t slot = p.lent[k].second;
+                    if (old_idx < 0 || (size_t) old_idx >= n_all) continue;
+                    const int64_t l = old_idx / g.n_expert, e = old_idx % g.n_expert;
+                    if (xcache.device_slot(slot) == nullptr || host_res[(size_t) old_idx] != strata::core::kNotResident)
+                        continue;
+                    if (!pinned_pair.empty() && pinned_pair[(size_t) old_idx] != 0) continue;
+                    if (comp && (!src.has_resident(l, e) || !src.pinned(l, e))) continue;
+                    by_layer[(size_t) l].push_back(k);
+                }
+                struct Cand { float sc; int32_t e; uint8_t was_lent; };
+                std::vector<Cand> cands;
+                std::vector<uint8_t> was_lent((size_t) g.n_expert, 0);
+                for (int64_t l = 0; l < g.n_layers; ++l) {
+                    const auto& idxs = by_layer[(size_t) l];
+                    if (idxs.empty()) continue;
+                    std::fill(was_lent.begin(), was_lent.end(), 0);
+                    for (size_t k : idxs) was_lent[(size_t) (p.lent[k].first % g.n_expert)] = 1;
+                    cands.clear();
+                    const size_t base = (size_t) l * (size_t) g.n_expert;
+                    for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
+                        const size_t idx = base + (size_t) e;
+                        if (host_res[idx] != strata::core::kNotResident) continue;
+                        if (helper_holds(l, e) || (remote_opt && remote_opt->owns(l, e))) continue;
+                        if (comp && (src.resident_blob(l, e) == nullptr || !src.pinned(l, e))) continue;
+                        const float sc = has_usage ? drive.d.usage[idx] : pf_u[idx];
+                        cands.push_back({sc, e, was_lent[(size_t) e]});
+                    }
+                    if (cands.size() < idxs.size()) continue;
+                    std::partial_sort(cands.begin(), cands.begin() + (ptrdiff_t) idxs.size(), cands.end(),
+                                      [](const Cand& a, const Cand& b) {
+                                          if (a.sc != b.sc) return a.sc > b.sc;
+                                          if (a.was_lent != b.was_lent) return a.was_lent > b.was_lent;
+                                          return a.e < b.e;
+                                      });
+                    for (size_t j = 0; j < idxs.size(); ++j) {
+                        const int32_t new_idx = (int32_t) (base + (size_t) cands[j].e);
+                        p.lent[idxs[j]].first = new_idx;
+                        if (!cands[j].was_lent) ++reassigned;
+                    }
+                }
+            }
+            std::fprintf(stderr, "strata serve: prefill-warmed cache: reassigned %zu/%zu lent slots (cold=%d, burst=%d)\n",
+                         reassigned, total_lent, cold_start ? 1 : 0, prefill_warm_burst);
+            sp.clear_route_hist();
+        };
+
         auto begin_async_loan_return = [&](PfPart& p) -> bool {
             if (!async_loan_return_on || !serial_windows || g_deterministic || o.batch > 1 || o.no_pool ||
                 o.prefill_head_alias || o.vram_elastic || kvg.on || !stages.empty() || multi_gpu ||
@@ -23889,6 +23988,8 @@ int main(int argc, char** argv) {
                 std::sort(cuts.begin(), cuts.end());   // the skipped -1s first, n - 1 still last
             }
             int64_t at = read_from;
+            sp.clear_route_hist();
+            prefill_warm_burst = 0;
             // STRATA_ADMIT_MERGE_FIRST: the last part, when it goes through the windows, leaves its last tokens (up to
             // max_t with the last prompt token) to the first window, which starts at merge_at (-1: the first window
             // holds the last prompt token alone).  Only where every window row is the same in any window: a batch
@@ -23918,6 +24019,7 @@ int main(int argc, char** argv) {
                 err.clear();
                 const bool win = windows_ok(at, to);
                 if (win) {
+                    if (!cancelled && !pipe && pf_parts.size() == 1) warm_cache_from_prefill(pf_parts[0]);
                     const bool win_async = !cancelled && !pipe && pf_parts.size() == 1 && !pf_parts[0].lent.empty() &&
                                            begin_async_loan_return(pf_parts[0]);
                     if (!win_async && !refill(err)) {
@@ -24015,6 +24117,7 @@ int main(int argc, char** argv) {
                                  (long long) message_at, (long long) (turn_at - message_at));
             }
             sp.clear_ple_carry();
+            if (!cancelled && max_new > 0 && !pipe && pf_parts.size() == 1) warm_cache_from_prefill(pf_parts[0]);
             const bool async_loan_started = !cancelled && max_new > 0 && !pipe && pf_parts.size() == 1 &&
                                             begin_async_loan_return(pf_parts[0]);
             if (!async_loan_started && !refill(err)) {
@@ -25429,7 +25532,8 @@ int main(int argc, char** argv) {
                 else if (strata::spec::mtp_q_applies(use_mtp, req_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp)) ver.set_spec_q(mtp.spec_q(), T_mtp - 1);   // only candidates the MTP drew
                 const auto decode_pool_fn = use_mtp && mtp.prob() ? invariant_win_pool_fn : win_pool_fn;
                 const bool adapt_due = !drive.d.usage.empty() && !ajob && !loan_ret.state.active() && !loan_ret.residency_pending &&
-                                       pending.empty() && ((rounds + 1) % o.adapt_iv(rounds)) == 0;
+                                       pending.empty() && (prefill_warm_burst > 0 || ((rounds + 1) % o.adapt_iv(rounds)) == 0);
+                if (adapt_due && prefill_warm_burst > 0) --prefill_warm_burst;
                 bool adapt_ok = true;
                 bool adapt_started = false;
                 Clock::time_point a_hook_t{};

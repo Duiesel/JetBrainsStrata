@@ -1711,6 +1711,14 @@ struct Prefill::Impl {
     int64_t group_cap = 0;
     std::unique_ptr<mmq::Context> mmq_ctx;
     std::vector<int32_t> ids_host, slot_host, src_host, cnt, off;
+    // Prefill-warmed expert cache seeding (STRATA_PREFILL_WARM_CACHE): recency-decayed per-(layer, expert)
+    // routing counts collected via 1 KB/layer D2D into a 40 KB device buffer + 1 single D2H at chunk end
+    // (zero PCIe copy-engine contention during H2D expert streaming).
+    int32_t* route_cnt_dev = nullptr;
+    int32_t* route_cnt_pin = nullptr;
+    std::vector<int32_t> route_cnt_pageable;
+    std::vector<float> route_hist;
+    bool route_hist_has_data = false;
     // set_cpu_pool: a small chunk's CPU experts. The layer's MoE input (T x N, from `mixed`), the rows the pool writes
     // (Dm's tail, in Dm's row order), ones for row_sd (the CPU's rows carry s_down already), all pinned; and the
     // pool's per-token activations and jobs.
@@ -2022,6 +2030,8 @@ void Prefill::release() {
     if (impl_->kv_released) cudaEventDestroy(impl_->kv_released);
     if (impl_->kv_ready) cudaEventDestroy(impl_->kv_ready);
     if (impl_->grp_host) cudaFreeHost(impl_->grp_host);
+    if (impl_->route_cnt_dev) cudaFree(impl_->route_cnt_dev);
+    if (impl_->route_cnt_pin && impl_->route_cnt_pageable.empty()) cudaFreeHost(impl_->route_cnt_pin);
     if (impl_->lm.dev) cudaFree(impl_->lm.dev);
     if (impl_->lm.R_host) cudaFreeHost(impl_->lm.R_host);
     if (impl_->lm.tab_host) cudaFreeHost(impl_->lm.tab_host);
@@ -2789,6 +2799,21 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     m.steps_host.resize(T * strata::kernels::kStepCount);
     m.steps_up.init(T * strata::kernels::kStepCount);
     m.ids_host.resize(T * K); m.slot_host.resize(T * K); m.src_host.resize(T * K); m.cnt.resize(m.g->n_expert); m.off.resize(m.g->n_expert + 1);
+    if (m.route_cnt_pin == nullptr && g.n_layers > 0 && g.n_expert > 0) {
+        const size_t n_rc = (size_t) g.n_layers * (size_t) g.n_expert;
+        void* rh = nullptr;
+        if (!force_pageable() && cudaHostAlloc(&rh, n_rc * sizeof(int32_t), cudaHostAllocDefault) == cudaSuccess) {
+            m.route_cnt_pin = (int32_t*) rh;
+        } else {
+            cudaGetLastError();
+            m.route_cnt_pageable.assign(n_rc, 0);
+            m.route_cnt_pin = m.route_cnt_pageable.data();
+        }
+        if (m.route_cnt_dev == nullptr && cudaMalloc((void**) &m.route_cnt_dev, n_rc * sizeof(int32_t)) != cudaSuccess) {
+            cudaGetLastError();
+            m.route_cnt_dev = nullptr;
+        }
+    }
     {
         // the routing tables, the MMQ group bounds (bounds_ints: with STRATA_PF_GROUP_SCRATCH, the sub-ranges' tables too);
         // STRATA_MMQ_WS: the in-place offsets (n_expert int64) and the weight-stationary layers' chunks (4 int32 each,
@@ -5039,6 +5064,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             return true;
         };
         if (!kv_prefetch_after(LB, qsa_index)) return false;
+        const bool track_route_hist = (m.route_cnt_pin != nullptr && next_ == nullptr && hand_in_ == nullptr &&
+                                       LB == 0 && LE == g.n_layers);
+        bool route_hist_d2d = false;
+        bool route_hist_host = false;
+        if (track_route_hist) {
+            std::memset(m.route_cnt_pin, 0, (size_t) g.n_layers * (size_t) g.n_expert * sizeof(int32_t));
+        }
         // step 3: this chunk's stream - every non-resident expert of every layer, layer by layer in id order (entry
         // k lands in ring slot k % ring); a copy is issued once the entry `ring` before it is consumed (its slot's
         // `used` event recorded), so the copy stream never waits on an event that is not queued yet
@@ -6414,6 +6446,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         if (fused_nat && !fp4_nat && !fp8_nat) fused::p1a_input(had_gu ? nullptr : m.mixed_h, m.H_bytes);
                         bool p1a_layer = false;
                         fused::group(m.ids, T * K, (int) K, (int) m.g->n_expert, m.GU, m.slot_dev, m.src_dev, m.cs);
+                        if (track_route_hist && m.GU != nullptr && m.route_cnt_dev != nullptr) {
+                            // moe_fused::tables() places int32_t cnt[n_expert] at byte offset 0 of m.GU.
+                            // Copy D2D on m.cs (zero PCIe/copy-engine contention with H2D expert streaming).
+                            if (cudaMemcpyAsync(m.route_cnt_dev + (size_t) l * (size_t) m.g->n_expert, m.GU,
+                                                (size_t) m.g->n_expert * sizeof(int32_t), cudaMemcpyDeviceToDevice, m.cs) == cudaSuccess) {
+                                route_hist_d2d = true;
+                            } else {
+                                cudaGetLastError();
+                            }
+                        }
                         // launches over the experts in id order, each at most kMaxBatch experts (STRATA_PF_BATCH: below)
                         // of which at most a third of the ring streamed: the next batch's blobs arrive while one computes.
                         // An expert the routing did not pick has no tiles; its ring slot is given back with its batch.
@@ -6673,6 +6715,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             const int32_t e = ids_h[(size_t) i];
                             if (e < 0 || e >= m.g->n_expert) { err = "prefill: routed id out of range"; return false; }
                             ++m.cnt[(size_t) e];
+                        }
+                        if (track_route_hist) {
+                            std::memcpy(m.route_cnt_pin + (size_t) l * (size_t) m.g->n_expert, m.cnt.data(),
+                                        (size_t) m.g->n_expert * sizeof(int32_t));
+                            route_hist_host = true;
                         }
                         // STRATA_PREFILL_ROUTED_STREAM: this layer's routing to the issuer (it drops the unrouted entries
                         // it has not issued yet; the walk below gives every unrouted entry back without reading it)
@@ -8832,17 +8879,44 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             if (!on_taps(tap_dev_, tap_rows, p0 + tap_t0, err)) return false;
         }
 #endif
+        if (track_route_hist && route_hist_d2d && !route_hist_host && m.route_cnt_dev != nullptr) {
+            // Single 40 KB D2H copy at end of chunk after all layer H2D expert streaming is done.
+            if (cudaMemcpyAsync(m.route_cnt_pin, m.route_cnt_dev,
+                                (size_t) g.n_layers * (size_t) g.n_expert * sizeof(int32_t),
+                                cudaMemcpyDeviceToHost, m.cs) != cudaSuccess) {
+                cudaGetLastError();
+                route_hist_d2d = false;
+            }
+        }
+        const bool route_hist_ready = track_route_hist && (route_hist_d2d || route_hist_host);
         if (on_chunk || on_stage_chunk) {
             const auto toc = Clock::now();
             if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
                 err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
+            if (route_hist_ready) {
+                const size_t n_rc = (size_t) g.n_layers * (size_t) g.n_expert;
+                if (m.route_hist.size() != n_rc) m.route_hist.assign(n_rc, 0.0f);
+                for (size_t i = 0; i < n_rc; ++i)
+                    m.route_hist[i] = m.route_hist[i] * 0.5f + (float) m.route_cnt_pin[i];
+                m.route_hist_has_data = true;
+            }
             const auto toc2 = Clock::now();
             if (on_stage_chunk && !on_stage_chunk(p0 + T, err)) return false;
             if (on_chunk && !on_chunk(m.R, T, p0, err)) return false;
             host_sync_ms += std::chrono::duration<double, std::milli>(toc2 - toc).count();
             host_chunk_ms += ms_since(toc2);
+        } else if (route_hist_ready) {
+            if (route_hist_d2d && cudaStreamSynchronize(m.cs) != cudaSuccess) {
+                err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            const size_t n_rc = (size_t) g.n_layers * (size_t) g.n_expert;
+            if (m.route_hist.size() != n_rc) m.route_hist.assign(n_rc, 0.0f);
+            for (size_t i = 0; i < n_rc; ++i)
+                m.route_hist[i] = m.route_hist[i] * 0.5f + (float) m.route_cnt_pin[i];
+            m.route_hist_has_data = true;
         }
     }
     // Do not drain the successor here. This is the overlap: an intermediate
@@ -10866,6 +10940,21 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                          (long long) p->stats_.experts_resident, (long long) p->stats_.experts_streamed);
     }
     return true;
+}
+
+void Prefill::clear_route_hist() {
+    if (!impl_) return;
+    std::fill(impl_->route_hist.begin(), impl_->route_hist.end(), 0.0f);
+    impl_->route_hist_has_data = false;
+}
+
+const std::vector<float>& Prefill::route_hist() const {
+    static const std::vector<float> kEmpty;
+    return impl_ ? impl_->route_hist : kEmpty;
+}
+
+bool Prefill::has_route_hist() const {
+    return impl_ && impl_->route_hist_has_data && !impl_->route_hist.empty();
 }
 
 }  // namespace strata::prefill
