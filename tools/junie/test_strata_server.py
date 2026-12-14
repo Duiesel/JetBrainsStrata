@@ -417,6 +417,22 @@ class TestInklingConfigSynthesis(unittest.TestCase):
             self.assertEqual(cfg["gpu"], 0)
             self.assertEqual(cfg["reasoning_effort"], "none")
             self.assertEqual(cfg["drafting"], "dflash2")
+
+            # Directory-based DFlash2 package (containing model.safetensors) is also detected as DFlash2.
+            draft_dir = root / "models" / "Inkling-2-Mini-DFlash2"
+            _touch(draft_dir / "model.safetensors", b"df2")
+            cfg_dir = self._run_print_config(
+                [
+                    "--bin-dir", str(bin_dir),
+                    "--model", str(model),
+                    "--draft-model", str(draft_dir),
+                    "--tokenizer", str(tok),
+                ]
+            )
+            self.assertEqual(cfg_dir["drafting"], "dflash2")
+            self.assertEqual(cfg_dir["env"]["STRATA_INK_DFLASH2"], str(draft_dir.resolve()))
+            self.assertIn("dflash2", cfg_dir["args"])
+            self.assertNotIn("--dspark", cfg_dir["args"])
             self.assertEqual(cfg["env"]["STRATA_INK_DFLASH2"], str(draft.resolve()))
             self.assertEqual(cfg["slot_save_path"], str(slots.resolve()))
             self.assertIn("--native", cfg["args"])

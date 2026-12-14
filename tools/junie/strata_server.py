@@ -579,6 +579,8 @@ def _parse_gpu_value(gpu: str | None) -> int | str | None:
 
 
 def _is_dflash2_file(path: Path) -> bool:
+    if path.is_dir():
+        return (path / "model.safetensors").is_file() or (path / INKLING_DFLASH2_FILE).is_file()
     name = path.name.lower()
     return path.suffix.lower() == ".safetensors" and name != "mtp.safetensors"
 
