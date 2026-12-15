@@ -2535,10 +2535,12 @@ struct InkDSpark {
 
     // DFlash 2 drafts one linear chain, so its "tree" is a path of the anchor and up to 7 drafts. The node count follows the same expected-tokens-per-cost rule
     // as the beam tree below (adaptive_moe_ratio > 0), with the chain's cumulative confidences as the prefix probabilities.
-    // Cost of one more verify row, in plain steps, at context position apos: 0 where the K/V is in VRAM (a 24 GB card or more), else about 2.2e-5 per context token
-    // (RTX 5060 Ti: 32K -> 0.7, 128K -> 1.3 measured). A step at or above 0.5 (about 25K tokens) is a plain step.
+    // Cost of one more verify row, in plain steps, at context position apos: 0 where the K/V is in VRAM (a 24 GB card or more)
+    // or managed by two-tier KVQ (compressed K2V1 codes + GPU resident LRU, not full FP8 PCIe scans), else about 2.2e-5 per context
+    // token for uncompressed host-offloaded K/V (RTX 5060 Ti: 32K -> 0.7, 128K -> 1.3 measured). A step at or above 0.5 (~25K) is plain.
     double df2_ctx_cost(int apos) const {
-        return (df2 && df2->host_codebooks) ? std::min(3.0, 2.2e-5 * (double)std::max(0, apos - 2048)) : 0.0;
+        if (!df2 || r.kvq.enabled) return 0.0;
+        return df2->host_codebooks ? std::min(3.0, 2.2e-5 * (double)std::max(0, apos - 2048)) : 0.0;
     }
     bool df2_plain_ctx(int apos) const { return df2_ctx_cost(apos) >= 0.5; }
 
