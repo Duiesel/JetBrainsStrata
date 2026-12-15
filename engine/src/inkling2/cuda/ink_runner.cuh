@@ -2074,7 +2074,7 @@ struct InkCudaModel {
                                     InkElasticSec4Pool::slots_allowed(sm120_plan_slots_ref().load()) && strata::core::vmm_available() &&
                                     vt0 <= (20ull << 30) && vt0 > (13ull << 30);
         const bool kvq_16g_plan = sm120_plan_kvq_ref().load() && !ls_active && !ep2_active &&
-                                  sm120_plan_slots_ref().load() == 1 && vt0 <= (20ull << 30) && vt0 > (13ull << 30);
+                                  sm120_plan_slots_ref().load() == 1 && vt0 <= (20ull << 30) && vt0 >= (8ull << 30);
         const size_t eff_wddm0 = kvq_16g_plan
             ? std::min<size_t>(wddm_floor0, 512ull << 20)
             : (elastic_cap_ok ? std::min<size_t>(wddm_floor0, 896ull << 20) : wddm_floor0);
@@ -2124,7 +2124,7 @@ struct InkCudaModel {
         size_t max_body_all = 0;
         for (int di = 0; di < n_total; ++di) max_body_all = std::max<size_t>(max_body_all, eff_bytes[di]);
         const size_t pf_bytes = 2 * InkHybridEngine::pf_stage_size(max_body_all);
-        const size_t hyb_post_res = std::max(res0, (size_t)(1664ull << 20));
+        const size_t hyb_post_res = kvq_16g_plan ? res0 : std::max(res0, (size_t)(1664ull << 20));
         const size_t hyb_bud0 = (vf0 > hyb_post_res + pf_bytes + (64ull << 20)) ? (vf0 - hyb_post_res - pf_bytes - (64ull << 20)) : 0;
 
         n_vram_experts = 0; n_peer_experts = 0; n_host_experts = 0;

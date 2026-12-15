@@ -205,12 +205,16 @@ static VramPlan plan_vram_reserve(const VramPlanIn& in) {
     // the C64_SPEC part: the plan must not hold 5.7 GB of VRAM back for them at 64 slots (the 12 / 8 GB hybrid rows have no C64_SPEC and kept 0 experts on the card: PLAN-0225 item 23).
     const bool swa_host = (in.max_slots >= 16) && (p.c64_host_kv || opt5060.compact_vram);
     p.swa_host_bytes = swa_host ? (size_t)40 * in.max_slots * p.swa_r * p.per_visit_pos : 0ull;
-    // Single-slot <=20 GiB slab runs (no-draft or DSpark) use contiguous KV/act slabs + 4 MiB cuBLAS workspace.
+    // Single-slot <=20 GiB slab runs use contiguous KV/act slabs + 4 MiB cuBLAS workspace.
+    // Under two-tier KVQ, phase separation applies to <=20 GiB cards (12-16 GB) with or without DFlash2
+    // so DFlash2's ~432 MiB footprint is budgeted accurately instead of over-reserving ~1.2 GiB and spilling experts.
     static const bool slab_res_on = [] { const char* e = std::getenv("STRATA_INK_SLAB"); return !(e && e[0] == '0'); }();
+    const bool df2_req = in.build_screen && strata::ink::InkDFlash2::requested();
     const bool tight_slab_16g = slab_res_on && !opt5060.pack && in.max_slots == 1 &&
-                                !(in.build_screen && strata::ink::InkDFlash2::requested()) &&
+                                !df2_req &&
                                 in.total_vram > (13ull << 30) && in.total_vram <= (20ull << 30);
-    const bool kvq_phase_16g = kvq_req && tight_slab_16g &&
+    const bool kvq_phase_16g = kvq_req && slab_res_on && !opt5060.pack && in.max_slots == 1 &&
+                               in.total_vram <= (20ull << 30) &&
                                !(std::getenv("STRATA_INK_KVQ_PHASE_SEP") && std::getenv("STRATA_INK_KVQ_PHASE_SEP")[0] == '0');
     const size_t eff_swa_r = kvq_phase_16g ? (size_t)(strata::ink::kInkSwaWin + 32) : p.swa_r;
     const size_t kvq_fixed_bytes = kvq_req
@@ -232,7 +236,7 @@ static VramPlan plan_vram_reserve(const VramPlanIn& in) {
     p.ws_pad = opt5060.pack
         ? ((in.max_slots >= 16 ? (700ull << 20) : (420ull << 20)) + p.dspark_pad)
         : (kvq_phase_16g
-            ? ((256ull << 20) + (in.build_screen ? (96ull << 20) : 0ull))
+            ? ((256ull << 20) + (df2_req ? (464ull << 20) : (in.build_screen ? (96ull << 20) : 0ull)))
             : (tight_slab_16g
                 ? ((448ull << 20) + (in.build_screen ? (192ull << 20) : 0ull))
                 : (((in.max_slots >= 8) ? (1280ull << 20)
@@ -263,13 +267,13 @@ static VramPlan plan_vram_reserve(const VramPlanIn& in) {
         }
     }
     p.min_reserve_bytes = p.min_kv_bytes + p.ws_pad;
-    // DFlash 2 on a card with hybrid experts (not the compact 16 GB mode): hold back what its weights, rings and graphs need, as --vram-reserve-mib 1850 does
-    if (in.build_screen && !strata::ink::sm120_cfg(in.gpu_id).fast && strata::ink::InkDFlash2::requested()) p.min_reserve_bytes = std::max<size_t>(p.min_reserve_bytes, (size_t)(1850.0 + strata::ink::df2_big_mib(strata::ink::df2_variant(in.total_vram < (24ull << 30))) - strata::ink::df2_big_mib(strata::ink::Df2Variant{2, 2})) << 20);
-    // RTX 50 fast path (the big-card rows, not the 16 GB compact mode, which has its own precheck with the same margin): the start must end with a crash margin free. The reserve above
+    // DFlash 2 on a card with hybrid experts (not the compact 16 GB mode or single-slot KVQ phase-sep): hold back what its weights, rings and graphs need, as --vram-reserve-mib 1850 does
+    if (in.build_screen && !strata::ink::sm120_cfg(in.gpu_id).fast && !kvq_phase_16g && strata::ink::InkDFlash2::requested()) p.min_reserve_bytes = std::max<size_t>(p.min_reserve_bytes, (size_t)(1850.0 + strata::ink::df2_big_mib(strata::ink::df2_variant(in.total_vram < (24ull << 30))) - strata::ink::df2_big_mib(strata::ink::Df2Variant{2, 2})) << 20);
+    // RTX 50 fast path (the big-card rows, not the 16 GB compact mode or single-slot KVQ phase-sep, which have exact sizing): the start must end with a crash margin free. The reserve above
     // is what the K/V, workspaces and drafter are PLANNED to take; the real runner, K/V and DFlash 2 took ~370 MiB more, which left 24-32 MiB free on a 5090 whose other programs held
     // 11.8-12.7 GB, and the first graph capture / top-k / tier swap then died (CUDA error 1 or out of memory). The old path keeps its sizing (same memory as main).
     const auto& s120_res = strata::ink::sm120_cfg(in.gpu_id);
-    if (s120_res.fast && (s120_res.fp8_cache || s120_res.dspark_opt) && !opt5060.compact_vram && !opt5060.pack && in.max_slots <= 8) {
+    if (s120_res.fast && (s120_res.fp8_cache || s120_res.dspark_opt) && !opt5060.compact_vram && !opt5060.pack && !kvq_phase_16g && in.max_slots <= 8) {
         p.min_reserve_bytes += (size_t)256 << 20;
     }
     if (opts.vram_reserve_mib >= 0) {
