@@ -134,6 +134,7 @@ struct VramPlanIn {
     int gpu_id = 0;
     int sm_cc = 0;
     size_t total_vram = 0;
+    size_t eff_vram = 0;        // min(total_vram, free_vram + 2 GiB): lets a busy 24/32 GB card take the tight 12-16 GB KVQ plan
     int max_slots = 1;
     int kv_offload_mode = 0;    // 1 on, -1 off, 0 auto
     bool build_screen = false;  // the DSpark drafter will be built
@@ -206,17 +207,24 @@ static VramPlan plan_vram_reserve(const VramPlanIn& in) {
     const bool swa_host = (in.max_slots >= 16) && (p.c64_host_kv || opt5060.compact_vram);
     p.swa_host_bytes = swa_host ? (size_t)40 * in.max_slots * p.swa_r * p.per_visit_pos : 0ull;
     // Single-slot <=20 GiB slab runs use contiguous KV/act slabs + 4 MiB cuBLAS workspace.
-    // Under two-tier KVQ, phase separation applies to <=20 GiB cards (12-16 GB) with or without DFlash2
-    // so DFlash2's ~432 MiB footprint is budgeted accurately instead of over-reserving ~1.2 GiB and spilling experts.
+    // Under two-tier KVQ, phase separation applies whenever effective VRAM is <=20 GiB (12-16 GB cards
+    // or larger cards with <=18 GiB free) with or without DFlash2, and explicitly reserves for the peak
+    // PP expansion of swa_ring + act_slab(eff_chunk) + moe_ws(eff_chunk) (or decode KVQ codes+graphs)
+    // so bulk prefill never oversubscribes WDDM and spills weights/slabs to system RAM.
     static const bool slab_res_on = [] { const char* e = std::getenv("STRATA_INK_SLAB"); return !(e && e[0] == '0'); }();
-    const bool df2_req = in.build_screen && strata::ink::InkDFlash2::requested();
+    const size_t plan_vram = (in.eff_vram > 0) ? in.eff_vram : in.total_vram;
+    const bool df2_req = opts.enable_dspark && in.build_screen && strata::ink::InkDFlash2::requested();
     const bool tight_slab_16g = slab_res_on && !opt5060.pack && in.max_slots == 1 &&
                                 !df2_req &&
                                 in.total_vram > (13ull << 30) && in.total_vram <= (20ull << 30);
     const bool kvq_phase_16g = kvq_req && slab_res_on && !opt5060.pack && in.max_slots == 1 &&
-                               in.total_vram <= (20ull << 30) &&
+                               plan_vram <= (20ull << 30) &&
                                !(std::getenv("STRATA_INK_KVQ_PHASE_SEP") && std::getenv("STRATA_INK_KVQ_PHASE_SEP")[0] == '0');
     const size_t eff_swa_r = kvq_phase_16g ? (size_t)(strata::ink::kInkSwaWin + 32) : p.swa_r;
+    const size_t kvq_pp_expand = (kvq_phase_16g && p.eff_chunk > 32)
+        ? (size_t)(p.eff_chunk - 32) * ((in.build_screen ? 530ull : 494ull) << 10)
+        : 0ull;
+    const size_t kvq_runtime_peak = kvq_phase_16g ? std::max<size_t>(kvq_pp_expand, 512ull << 20) : 0ull;
     const size_t kvq_fixed_bytes = kvq_req
         ? strata::ink::kvq::InkKvqStore::estimate_vram_bytes(std::max(p.eff_chunk, 64), opts.max_ctx, in.build_screen ? 16 : 1)
         : 0ull;
@@ -229,14 +237,14 @@ static VramPlan plan_vram_reserve(const VramPlanIn& in) {
     p.dspark_pad = in.build_screen ? (opt5060.pack ? (540ull << 20) : (224ull << 20)) : 0ull;
     // STRATA_INK_DRAFTER=dflash2: the DFlash 2 drafter's weights (Q8 + bf16) and scratch, ~480 MiB more than DSpark's buffers, are held back
     if (in.build_screen && strata::ink::InkDFlash2::requested()) {
-        strata::ink::Df2Variant dv = strata::ink::df2_variant(in.total_vram < (24ull << 30));
+        strata::ink::Df2Variant dv = strata::ink::df2_variant(plan_vram < (24ull << 30));
         if (strata::ink::df2_5090_c1_mix_wanted(in.gpu_id, in.max_slots)) { dv.attn = 1; dv.ffn = 3; }
         p.dspark_pad += (strata::ink::sm120_cfg(in.gpu_id).fast ? (strata::ink::df2_total_mib(dv, in.max_slots) - 200ull) : (strata::ink::df2_f32_path() ? strata::ink::df2_total_mib(dv, in.max_slots) - 100ull : 42ull * (size_t)std::min(in.max_slots, 8))) << 20;   // NV-OLDER (below sm_80): the whole drafter (FP32 matrices, block weights, scratch, rings), as the RTX 50 fast branch counts it: with 4 slots the planned K/V + workspace side exceeds the 1850 MiB figure below, and the drafter then took the last MiB (2080 Ti, --parallel 4: out of memory at the first request)   // the compact (pack) loader leaves DSpark's weights off the card
     }
     p.ws_pad = opt5060.pack
         ? ((in.max_slots >= 16 ? (700ull << 20) : (420ull << 20)) + p.dspark_pad)
         : (kvq_phase_16g
-            ? ((256ull << 20) + (df2_req ? (464ull << 20) : (in.build_screen ? (96ull << 20) : 0ull)))
+            ? ((256ull << 20) + (df2_req ? (464ull << 20) : (in.build_screen ? (96ull << 20) : 0ull)) + kvq_runtime_peak)
             : (tight_slab_16g
                 ? ((448ull << 20) + (in.build_screen ? (192ull << 20) : 0ull))
                 : (((in.max_slots >= 8) ? (1280ull << 20)
@@ -591,7 +599,12 @@ public:
         // Compute exact minimum KV + ShortConv + workspace headroom BEFORE pinning experts!
         // Keep lossless FP16 KV as default when Host KV Offload handles capacity (#552)!
         max_slots_ = std::max(1, std::min(kMaxParallelSlots, opts.parallel));
-        strata::ink::df2_small_card() = prop.totalGlobalMem < (24ull << 30);
+        size_t init_vf = 0, init_vt = 0;
+        const bool have_init_mem = (strata::ink::ink_cuda_mem_info(&init_vf, &init_vt, gpu_id_) == cudaSuccess && init_vt > 0);
+        const size_t eff_vram = have_init_mem
+            ? std::min<size_t>(prop.totalGlobalMem, init_vf + (2ull << 30))
+            : prop.totalGlobalMem;
+        strata::ink::df2_small_card() = eff_vram < (24ull << 30);
         strata::ink::df2_parallel() = max_slots_;   // DFlash 2 as the default drafter only up to 16 slots (see ink_dflash2_path.cuh)
         int kv_offload_mode = (opts.kv_offload == "on") ? 1 : ((opts.kv_offload == "off") ? -1 : 0);
         // all of the sizing below is plan_vram_reserve() / plan_prefill_chunk() (top of this file)
@@ -600,6 +613,7 @@ public:
         plan_in.gpu_id = gpu_id_;
         plan_in.sm_cc = sm_cc;
         plan_in.total_vram = prop.totalGlobalMem;
+        plan_in.eff_vram = eff_vram;
         plan_in.max_slots = max_slots_;
         plan_in.kv_offload_mode = kv_offload_mode;
         plan_in.build_screen = (opts.enable_dspark && ((mf.m.dspark.present && strata::ink::df2_dspark_selected()) || strata::ink::df2_replaces_dspark(mf.path))) || strata::ink::ink_head_screen_wanted(gpu_id_);   // DFlash 2 (a sidecar) also needs the screen; PERF-STEP: the head screen needs the INT8 index of the unembedding
@@ -713,13 +727,13 @@ public:
         const auto& opt5060 = *plan_in.c5060;
         // The GPU picture reader (ink_vision_policy.h: 24 GB or more, or --vision-reader gpu): its weights and the working buffers of a 1,024-token picture
         // come out of the experts' budget like the KV and the workspace do, so the card is not filled to the last byte before the first picture.
-        primary_mem_bytes_ = prop.totalGlobalMem;
+        primary_mem_bytes_ = eff_vram;
         vit_planned_ = false;
         vit_elastic_ = false;
         vit_path_.clear();
         vit_idle_s_ = ink2::vision_idle_seconds(opts.vision_idle_s);
         if (!opts.vision_path.empty()) {
-            const ink2::VisionPlan vp = ink2::plan_vision_reader(ink2::vision_ask_from(opts.vision_reader), "cuda", (double)prop.totalGlobalMem / 1073741824.0);
+            const ink2::VisionPlan vp = ink2::plan_vision_reader(ink2::vision_ask_from(opts.vision_reader), "cuda", (double)eff_vram / 1073741824.0);
             ink2::VisionShardInfo vinfo;
             std::string verr0;
             if (vp.gpu && !ink2::vision_probe(opts.vision_path, vinfo, verr0)) {
@@ -2008,6 +2022,9 @@ public:
         return (double)nh * 100.0 > pct * 3072.0;
     }
     bool draft_plain_now(int ctx_pos) const override {
+        // Under two-tier KVQ (compressed GPU K2V1 codes + resident LRU, not uncompressed host-KV PCIe scans),
+        // DFlash 2 verify steps stay fast past kDraftPlainCtxHybrid (matches InkDSpark::df2_ctx_cost).
+        if (runner_ && runner_->kvq.enabled && dspark_ && dspark_->df2) return false;
         return strata::core::ink_draft_plain_step(draft_hybrid_now(), ctx_pos, draft_forced_, dev_cc_);
     }
 
@@ -2126,9 +2143,9 @@ public:
         int* out_drafted,
         std::string& /*err*/) {
         if (!initialized_ || model_.ls_active || !dspark_ || !dspark_->ready || slot != 0 || dspark_slot_ != 0) return 0;
-        // the ONE drafter rule, principle 2 (strata/core/ink_draft_rule.hpp): on a hybrid card (experts in host memory) a step from kDraftPlainCtxHybrid tokens of context on is a plain step.
-        // Per step, so it follows every request; `--draft on` turns it off; with all experts in VRAM the window governor decides alone.
-        if (strata::core::ink_draft_plain_step(draft_hybrid_now(), anchor_pos, draft_forced_, dev_cc_)) return 0;
+        // the ONE drafter rule, principle 2 (strata/core/ink_draft_rule.hpp): on a hybrid card (experts in host memory) a step from kDraftPlainCtxHybrid tokens of context on is a plain step,
+        // except for DFlash 2 under two-tier KVQ (see draft_plain_now).
+        if (draft_plain_now(anchor_pos)) return 0;
         const bool dspark_opt = strata::ink::rtx5090::dspark_opt_on() && (runner_->d_tree_anc32 != nullptr);
         const bool deep_tree = (runner_->d_tree_anc32 != nullptr);   // deep verify tree allocated (5090 builder or the 5060 Ti PLD graft)
         const int cap_limit = sampled ? 16 : 24;

@@ -21,6 +21,18 @@
 // automatic profile selection. Credit: kuraneko1 (_ryu15_), kuraneko1/Strata (MIT).
 #include "strata/inkling2/profile_rules.hpp"
 
+#if defined(_WIN32) && !defined(STRATA_USE_HIP) && !defined(SYCL_LANGUAGE_VERSION)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#define STRATA_INK_NVML_FREE 1
+#endif
+
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -140,18 +152,92 @@ inline size_t ink_emulate_vram_bytes() noexcept {
     return cap;
 }
 
+#if defined(STRATA_INK_NVML_FREE)
+// Windows WDDM: cudaMemGetInfo only counts THIS process's CUDA allocations and ignores VRAM held by
+// Windows DWM, browsers, IDEs, or other CUDA apps (e.g. occupy.ps1). NVML reports device-wide free VRAM
+// (the same figure as nvidia-smi). Taking min(cuda_free, nvml_free) prevents oversubscribing WDDM and
+// spilling expert weights / KV slabs to system RAM. Escape hatch: STRATA_INK_VRAM_FREE=process.
+inline bool ink_nvml_device_free(int target_dev, size_t& out) noexcept {
+    struct NvmlMemory { unsigned long long total, free, used; };
+    typedef int (*InitFn)(void);
+    typedef int (*ByBusFn)(const char*, void**);
+    typedef int (*MemFn)(void*, NvmlMemory*);
+    struct NvmlLib {
+        ByBusFn by_bus = nullptr;
+        MemFn mem = nullptr;
+        std::atomic<void*> handles[64];
+        NvmlLib() {
+            for (auto& h : handles) h.store(nullptr, std::memory_order_relaxed);
+            HMODULE mod = LoadLibraryExW(L"nvml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+            if (!mod) return;
+            const auto init = reinterpret_cast<InitFn>(reinterpret_cast<void*>(GetProcAddress(mod, "nvmlInit_v2")));
+            const auto bus  = reinterpret_cast<ByBusFn>(reinterpret_cast<void*>(GetProcAddress(mod, "nvmlDeviceGetHandleByPciBusId_v2")));
+            const auto m    = reinterpret_cast<MemFn>(reinterpret_cast<void*>(GetProcAddress(mod, "nvmlDeviceGetMemoryInfo")));
+            if (!init || !bus || !m || init() != 0) return;
+            by_bus = bus;
+            mem = m;
+        }
+    };
+    static NvmlLib lib;
+    if (!lib.mem) return false;
+    if (target_dev < 0) {
+        if (cudaGetDevice(&target_dev) != cudaSuccess) return false;
+    }
+    void* handle = (target_dev >= 0 && target_dev < 64)
+        ? lib.handles[target_dev].load(std::memory_order_acquire)
+        : nullptr;
+    if (!handle) {
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, target_dev) != cudaSuccess) return false;
+        char bus[32];
+        std::snprintf(bus, sizeof(bus), "%08X:%02X:%02X.0",
+                      static_cast<unsigned>(prop.pciDomainID),
+                      static_cast<unsigned>(prop.pciBusID),
+                      static_cast<unsigned>(prop.pciDeviceID));
+        if (lib.by_bus(bus, &handle) != 0 || !handle) return false;
+        if (target_dev >= 0 && target_dev < 64) {
+            lib.handles[target_dev].store(handle, std::memory_order_release);
+        }
+    }
+    NvmlMemory m{};
+    if (lib.mem(handle, &m) != 0) return false;
+    out = static_cast<size_t>(m.free);
+    return true;
+}
+#endif
+
 inline cudaError_t ink_cuda_mem_info(size_t* vfree, size_t* vtot, int dev = -1) {
     // #7093: cudaMemGetInfo answers for the CURRENT device, so `dev` has to be made current for the call: the layer split asked for
     // a peer card's memory while the primary card was current and got the primary's, so the peer's expert budget was far too small
     // (an RTX 3060 pair, SQ-20: the peer was budgeted 7.2 GiB with 10.8 GiB free), and its overflow became host experts it cannot compute.
     int prev_dev = -1;
+    int target_dev = dev;
     if (dev >= 0) {
         int cur_dev = -1;
         if (cudaGetDevice(&cur_dev) == cudaSuccess && cur_dev != dev && cudaSetDevice(dev) == cudaSuccess) prev_dev = cur_dev;
+    } else {
+        (void)cudaGetDevice(&target_dev);
     }
     cudaError_t ce = cudaMemGetInfo(vfree, vtot);
     if (prev_dev >= 0) cudaSetDevice(prev_dev);
     if (ce != cudaSuccess) return ce;
+#if defined(STRATA_INK_NVML_FREE)
+    static const bool use_nvml_free = []() -> bool {
+        const char* e = std::getenv("STRATA_INK_VRAM_FREE");
+        return !(e && std::strcmp(e, "process") == 0);
+    }();
+    if (use_nvml_free) {
+        size_t nvml_free = 0;
+        if (ink_nvml_device_free(target_dev, nvml_free) && nvml_free < *vfree) {
+            static std::atomic<bool> logged{false};
+            if ((*vfree - nvml_free) > (128ull << 20) && !logged.exchange(true)) {
+                std::fprintf(stderr, "[InkCUDA] WDDM device-wide free VRAM: %.0f MiB (cudaMemGetInfo: %.0f MiB)\n",
+                             (double)nvml_free / 1048576.0, (double)(*vfree) / 1048576.0);
+            }
+            *vfree = nvml_free;
+        }
+    }
+#endif
     if (const size_t emul = ink_emulate_vram_bytes(); emul > 0 && *vtot > emul) {
         const size_t delta = *vtot - emul;
         *vfree = (*vfree > delta) ? (*vfree - delta) : 0ull;

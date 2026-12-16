@@ -2074,9 +2074,10 @@ struct InkCudaModel {
                                     InkElasticSec4Pool::slots_allowed(sm120_plan_slots_ref().load()) && strata::core::vmm_available() &&
                                     vt0 <= (20ull << 30) && vt0 > (13ull << 30);
         const bool kvq_16g_plan = sm120_plan_kvq_ref().load() && !ls_active && !ep2_active &&
-                                  sm120_plan_slots_ref().load() == 1 && vt0 <= (20ull << 30) && vt0 >= (8ull << 30);
+                                  sm120_plan_slots_ref().load() == 1 && vt0 >= (8ull << 30) &&
+                                  (vt0 <= (20ull << 30) || vf0 <= (18ull << 30));
         const size_t eff_wddm0 = kvq_16g_plan
-            ? std::min<size_t>(wddm_floor0, 512ull << 20)
+            ? std::min<size_t>(wddm_floor0, 768ull << 20)
             : (elastic_cap_ok ? std::min<size_t>(wddm_floor0, 896ull << 20) : wddm_floor0);
         const size_t base_res0 = kvq_16g_plan
             ? (1152ull << 20)
@@ -3863,7 +3864,8 @@ struct InkCudaRunner {
         INK_CUBLAS_CK(cublasSetMathMode(cublas, CUBLAS_DEFAULT_MATH));
         {
             size_t vf_cb = 0, vt_cb = 0;
-            const bool small_card_cb = (ink_cuda_mem_info(&vf_cb, &vt_cb, m.primary_gpu) == cudaSuccess && vt_cb <= (20ull << 30));
+            const bool small_card_cb = (ink_cuda_mem_info(&vf_cb, &vt_cb, m.primary_gpu) == cudaSuccess &&
+                                        (vt_cb <= (20ull << 30) || sm120_plan_kvq_ref().load()));
             if ((m.all_sf4_vram || small_card_cb) && !m.ls_active) {
                 constexpr size_t kWsBytes = 4ull << 20;
                 d_cublas_ws = dalloc<uint8_t>(kWsBytes);
@@ -3875,7 +3877,8 @@ struct InkCudaRunner {
         {
             size_t vfree = 0, vtot = 0;
             INK_CK(ink_cuda_mem_info(&vfree, &vtot, m.primary_gpu));
-            const bool kvq_tight_16g = want_kvq && max_slots == 1 && !m.ls_active && !m.ep2_active && vtot <= (20ull << 30);
+            const bool kvq_tight_16g = want_kvq && max_slots == 1 && !m.ls_active && !m.ep2_active &&
+                                       (vtot <= (20ull << 30) || vfree <= (6ull << 30));
             tree_cap = (max_slots <= 4 && vfree > (700ull << 20) && !kvq_tight_16g) ? kInkMaxTree : 16;
             max_batch = std::max(max_batch, tree_cap);
             const auto& opt5060_r = ink_rtx5060ti_cfg(m.primary_gpu);
@@ -4346,13 +4349,19 @@ struct InkCudaRunner {
             cudaFree(d_gram128);
             kvq.wo_gram_ready = true;
         }
-        if (rtx5090::fp8_trunk_on() && !m.ls_active) {
-            // the FP8 copy is built only when what comes after it still fits: DFlash 2's weights, rings and scratch (the drafter is built after the runner) and a 256 MiB crash margin
+        if (rtx5090::fp8_trunk_on() && !m.ls_active && !(kvq_phase_sep && m.n_host_experts > 0)) {
+            // the FP8 copy is built only when what comes after it still fits: DFlash 2's weights, rings and scratch (the drafter is built after the runner),
+            // any KVQ phase-sep prefill expansion, and a 256 MiB crash margin
             size_t fp8_later = 0;
-            if (m.man.has_dspark && df2_replaces_dspark(m.path)) {
+            if ((m.man.has_dspark || draft_enabled) && df2_replaces_dspark(m.path)) {
                 size_t vf_l = 0, vt_l = 0;
-                if (ink_cuda_mem_info(&vf_l, &vt_l, m.primary_gpu) == cudaSuccess)
-                    fp8_later = (df2_total_mib(df2_variant(vt_l < (24ull << 30)), max_slots, df2_planned_rings_here(max_slots, vt_l, m.all_sf4_vram)) + 256ull) << 20;
+                if (ink_cuda_mem_info(&vf_l, &vt_l, m.primary_gpu) == cudaSuccess) {
+                    const bool small_df2 = df2_small_card() || (vt_l < (24ull << 30));
+                    fp8_later = (df2_total_mib(df2_variant(small_df2), max_slots, df2_planned_rings_here(max_slots, small_df2 ? (16ull << 30) : vt_l, m.all_sf4_vram)) + 256ull) << 20;
+                }
+            }
+            if (kvq_phase_sep && max_batch > kKvqDecActCap) {
+                fp8_later += (size_t)(max_batch - kKvqDecActCap) * ((draft_enabled ? 530ull : 494ull) << 10);
             }
             fp8_eng.init(m, max_batch, st, fp8_later);
         }

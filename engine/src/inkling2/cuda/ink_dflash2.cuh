@@ -233,7 +233,7 @@ struct InkDFlash2 {
         {
             size_t vf = 0, vt = 0;
             (void)ink_cuda_mem_info(&vf, &vt);
-            const bool small_vram = m.all_sf4_vram || (vt > 0 && vt < (24ull << 30));
+            const bool small_vram = m.all_sf4_vram || df2_small_card() || (vt > 0 && vt < (24ull << 30));
             var = df2_variant(small_vram);
             if (df2_5090_c1_mix_wanted(m.primary_gpu, max_slots)) { var.attn = 1; var.ffn = 3; }
             w4 = (var.attn == 2 || var.ffn == 2);
@@ -342,7 +342,7 @@ struct InkDFlash2 {
         {
             size_t vf = 0, vt = 0;
             (void)ink_cuda_mem_info(&vf, &vt);
-            host_codebooks = m.all_sf4_vram || (vt > 0 && vt < (24ull << 30));   // 206 MiB that 16 GB cards cannot spare; 7 x 17 rows of 512 B per draft
+            host_codebooks = m.all_sf4_vram || df2_small_card() || (vt > 0 && vt < (24ull << 30));   // 206 MiB that 16 GB cards cannot spare; 7 x 17 rows of 512 B per draft
         }
         if (const char* e = std::getenv("STRATA_INK_DFLASH2_CODEBOOK")) host_codebooks = (std::string(e) == "host");
         for (int which = 0; which < 2; ++which) {
