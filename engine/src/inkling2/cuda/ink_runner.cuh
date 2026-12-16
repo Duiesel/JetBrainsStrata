@@ -3548,11 +3548,12 @@ struct InkCudaRunner {
         const size_t MB = (size_t)std::max(cap, tree_cap);
         const size_t sp_cap = std::max<size_t>(std::max<size_t>((size_t)kInkAttnMaxSplits, (size_t)tree_cap * kInkAttnMaxSplits),
                                                (sm120_cfg(m.primary_gpu).tc_attn || tc_rule_possible() || tc_verify_sm120_enabled()) ? (size_t)tree_cap * (size_t)(tcattn::splits_dev(m.primary_gpu) + 1) : (size_t)0);
-        const bool dspark_is_q8 = draft_enabled && (m.tinfo("dspark.layers.0.mlp.gate_proj.weight").fmt == FMT_Q8ROW);
+        const TensorInfo* dspark_gate = draft_enabled ? m.man.find("dspark.layers.0.mlp.gate_proj.weight") : nullptr;
+        const bool dspark_is_q8 = !dspark_gate || (dspark_gate->fmt == FMT_Q8ROW);
         const size_t x_bf16_elems = m.all_sf4_vram
             ? std::max<size_t>(MB * (size_t)(3 * kInkHidden), 256ull * kInkDsparkInter)
             : std::max<size_t>(MB * (size_t)std::max(kInkQDim, kInkHidden),
-                               draft_enabled ? (256ull * (size_t)kInkDsparkInter) : (256ull * (size_t)kInkQDim));
+                               dspark_gate ? (256ull * (size_t)kInkDsparkInter) : (256ull * (size_t)kInkQDim));
         const size_t w_scr_elems = (m.all_sf4_vram && ink_rtx5060ti_cfg(m.primary_gpu).sm120_tc_smallm)
             ? (64ull * 64ull)
             : ((m.all_sf4_vram || !draft_enabled || dspark_is_q8)
