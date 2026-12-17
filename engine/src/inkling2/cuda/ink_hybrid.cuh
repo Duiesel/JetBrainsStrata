@@ -2907,6 +2907,10 @@ struct InkHybridEngine {
         uint8_t* h_arena = sec4_is_pinned ? h_sec4_pinned : h_sec4_pageable;
         for (const auto& ps : shadow_pending) {
             auto& tc = tclass[(size_t)ps.c];
+            // The copy waits for ev_step_done. Only now can we retire the old
+            // mapping: CPU jobs queued before the promotion may still read it
+            // when the background transfer is submitted.
+            tier_release_rslot(tc, ps.rslot);
             tc.rslot_busy[(size_t)ps.rslot] = 0;
             if (tc.pol.slot_of(ps.local_k) >= 0) {
                 const int g = tc.keys[(size_t)ps.local_k];
@@ -2924,9 +2928,9 @@ struct InkHybridEngine {
         shadow_inflight = false;
     }
 
-    // Acquire a RAM slot in class `c` (prefer free non-busy slot, else reclaim from hottest non-busy VRAM_SHADOWED expert).
+    // Choose without unpublishing the current owner. Busy slots cannot be reclaimed or evicted.
     // Returns rslot index, or -1 if none available (or if min_reclaim_use >= 0 and hottest shadowed is colder than min_reclaim_use).
-    int tier_acquire_rslot(int c, float min_reclaim_use = -1.0f) {
+    int tier_choose_rslot(int c, float min_reclaim_use = -1.0f) {
         auto& tc = tclass[(size_t)c];
         for (int r = 0; r < tc.n_ram_slots; ++r) {
             if (tc.rslot_owner[(size_t)r] < 0 && !tc.rslot_busy[(size_t)r]) return r;
@@ -2942,13 +2946,17 @@ struct InkHybridEngine {
         }
         if (best_h < 0) return -1;
         if (min_reclaim_use >= 0.0f && best_u <= min_reclaim_use) return -1;
-        const int rslot = tc.key_rslot[(size_t)best_h];
-        const int hg = tc.keys[(size_t)best_h];
-        tc.key_rslot[(size_t)best_h] = -1;
+        return tc.key_rslot[(size_t)best_h];
+    }
+
+    void tier_release_rslot(TierClass& tc, int rslot) {
+        const int previous = tc.rslot_owner[(size_t)rslot];
+        if (previous < 0) return;
+        const int hg = tc.keys[(size_t)previous];
+        tc.key_rslot[(size_t)previous] = -1;
         tc.rslot_owner[(size_t)rslot] = -1;
         host_meta[(size_t)hg].body = nullptr;
         orig_host_off[(size_t)hg] = 0;
-        return rslot;
     }
 
     // Quiet-PCIe async D2H pre-shadowing during decode: backs up coldest VRAM_ONLY experts into shadow RAM slots
@@ -3001,7 +3009,7 @@ struct InkHybridEngine {
             if (launched >= tier_bg_d2h_per_round) break;
             auto& tc = tclass[(size_t)cd.c];
             if (tc.key_rslot[(size_t)cd.local_k] >= 0) continue;
-            const int rslot = tier_acquire_rslot(cd.c, cd.eff_u + 1.0f);
+            const int rslot = tier_choose_rslot(cd.c, cd.eff_u + 1.0f);
             if (rslot < 0) continue;
             if (!waited) {
                 INK_CK(cudaEventRecord(ev_step_done, st));
@@ -3049,12 +3057,13 @@ struct InkHybridEngine {
                 if (!tc.pol.slot_alive(s)) continue;
                 const int owner = tc.pol.owners()[(size_t)s];
                 if (owner >= 0 && tier_shadow_mode && tc.key_rslot[(size_t)owner] < 0) {
-                    const int rslot = tier_acquire_rslot(c);
+                    const int rslot = tier_choose_rslot(c);
                     if (rslot < 0) {
                         min_safe_bytes = std::max(min_safe_bytes, end);
                         out_of_ram_slots = true;
                         break;
                     }
+                    tier_release_rslot(tc, rslot); // shrink has already synchronized the device
                     const int out_g = tc.keys[(size_t)owner];
                     const size_t roff = tc.ram_pool_off + (size_t)rslot * tc.slot_bytes;
                     const uint8_t* src = d_promo_pool + tc.pool_off + (size_t)s * tc.slot_bytes;
